@@ -125,11 +125,15 @@ const zenMaru = `https://fonts.googleapis.com/css2?family=Zen+Maru+Gothic:wght@9
         color: var(--on-accent);
         font-weight: 900;
         transform: translateY(-200%);
+        /* 画面の上に出しておくだけだと、Safari で上に引っぱったとき（ラバーバンド）に見えてしまうので透明にもする。
+           opacity なら Tab で移動する順番からは外れない */
+        opacity: 0;
     }
 
     .skip-link:focus {
         color: var(--on-accent);
         transform: none;
+        opacity: 1;
     }
 
     /* 背景にふわっと浮かぶ色の玉（桃色・ミント・ラベンダー） */
