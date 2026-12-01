@@ -145,8 +145,16 @@ const phrases = ['マイクがなくても会話に入れます。', '聞き専�
         align-items: center;
     }
 
+    /* 見出しの文字サイズを、画面幅ではなくこの列の幅から決めるための基準 */
+    .hero-copy {
+        container-type: inline-size;
+    }
+
+    /* 長いほうの行（「はなこが読み上げます。」「Discordのチャットを、」）はどちらも約11.5字ぶん。
+       画面幅だけで決めると2列の幅が狭い画面で列からはみ出し、「を、」「す。」だけが次の行に落ちるので、
+       列の幅に1行が収まる大きさ（8.4cqi）を上限にする */
     .hero h1 {
-        font-size: var(--fs-display);
+        font-size: min(var(--fs-display), 8.4cqi);
         line-height: 1.3;
         letter-spacing: 0.01em;
         margin: 22px 0 22px;
