@@ -1,0 +1,886 @@
+// はなこをパペットアニメーションで動かす（WebGL2、ライブラリなし）。
+// パーツ分けした透過画像を、格子状のメッシュに貼って変形させ、首振り・まばたき・口パク・髪や耳の揺れを付ける。
+// パーツ分けの書き出しに付いていた組み込み用のウィジェット（hanako-widget.js）を、サイトで使う機能だけにして移したもの。
+// 画像は tools/puppet/make-assets.mjs で、透明な余白を切り落として WebP にしている（rig.json の crop）
+
+/** rig.json の中身。座標はどれも、元の絵全体を 0〜1 とした値 */
+export type HanakoRig = {
+    width: number;
+    height: number;
+    /** 絵の中で、顔がもともと傾いている角度 */
+    headTiltRad: number;
+    pivots: Record<
+        | 'neck'
+        | 'head'
+        | 'earLeft'
+        | 'earRight'
+        | 'ahoge'
+        | 'eyeLeft'
+        | 'eyeRight'
+        | 'mouth'
+        | 'chest'
+        | 'leftArm'
+        | 'fxLeft'
+        | 'fxRight',
+        number[]
+    >;
+    layers: Record<
+        string,
+        {
+            /** メッシュを張る範囲 [x0, y0, x1, y1] */
+            bbox: number[];
+            /** 画像を切り出した範囲 [x, y, 幅, 高さ] */
+            crop: number[];
+        }
+    >;
+};
+
+export type Expression = 'happy' | 'smile' | 'closed' | 'wink' | 'talk';
+
+type Group =
+    | 'back_hair'
+    | 'ear_left'
+    | 'ear_right'
+    | 'ahoge'
+    | 'body'
+    | 'face'
+    | 'eye_L'
+    | 'eye_R'
+    | 'iris_L'
+    | 'iris_R'
+    | 'closed_L'
+    | 'closed_R'
+    | 'mouth_closed'
+    | 'mouth_open'
+    | 'front_hair'
+    | 'left_arm'
+    | 'fx_left'
+    | 'fx_right';
+
+// 奥から順に描く。depth は首を振ったときのずれ方（手前ほど大きく動く）、grid はメッシュの細かさ
+const LAYER_DEFS: { id: string; group: Group; depth: number; gridX: number; gridY: number; maskId?: string }[] = [
+    { id: 'back_hair', group: 'back_hair', depth: -0.34, gridX: 22, gridY: 28 },
+    { id: 'ear_left', group: 'ear_left', depth: -0.06, gridX: 12, gridY: 12 },
+    { id: 'ear_right', group: 'ear_right', depth: -0.06, gridX: 12, gridY: 12 },
+    { id: 'ahoge', group: 'ahoge', depth: 0.24, gridX: 10, gridY: 12 },
+    { id: 'body', group: 'body', depth: -0.25, gridX: 20, gridY: 24 },
+    { id: 'face_skin', group: 'face', depth: 0.0, gridX: 18, gridY: 20 },
+    { id: 'eye_sclera_L', group: 'eye_L', depth: 0.3, gridX: 10, gridY: 10 },
+    { id: 'eye_sclera_R', group: 'eye_R', depth: 0.3, gridX: 10, gridY: 10 },
+    // 瞳は白目の形で切り抜く（視線を動かしても白目からはみ出さない）
+    { id: 'eye_iris_L', group: 'iris_L', depth: 0.32, gridX: 10, gridY: 10, maskId: 'eye_sclera_L' },
+    { id: 'eye_iris_R', group: 'iris_R', depth: 0.32, gridX: 10, gridY: 10, maskId: 'eye_sclera_R' },
+    { id: 'eye_lashes_L', group: 'eye_L', depth: 0.34, gridX: 10, gridY: 10 },
+    { id: 'eye_lashes_R', group: 'eye_R', depth: 0.34, gridX: 10, gridY: 10 },
+    { id: 'eye_closed_L', group: 'closed_L', depth: 0.35, gridX: 10, gridY: 10 },
+    { id: 'eye_closed_R', group: 'closed_R', depth: 0.35, gridX: 10, gridY: 10 },
+    { id: 'mouth_closed', group: 'mouth_closed', depth: 0.34, gridX: 8, gridY: 8 },
+    { id: 'mouth_open', group: 'mouth_open', depth: 0.34, gridX: 8, gridY: 8 },
+    { id: 'front_hair', group: 'front_hair', depth: 0.42, gridX: 22, gridY: 26 },
+    { id: 'left_arm', group: 'left_arm', depth: 0.54, gridX: 14, gridY: 18 },
+    { id: 'fx_left', group: 'fx_left', depth: 0.65, gridX: 6, gridY: 6 },
+    { id: 'fx_right', group: 'fx_right', depth: 0.65, gridX: 6, gridY: 6 },
+];
+
+/** 読み込む画像の id の一覧（[id].webp） */
+export const HANAKO_LAYER_IDS = LAYER_DEFS.map((d) => d.id);
+
+class Spring {
+    x = 0;
+    v = 0;
+    constructor(
+        private stiffness: number,
+        private damping: number,
+    ) {}
+    step(target: number, dt: number, impulse = 0) {
+        this.v += impulse;
+        const force = (target - this.x) * this.stiffness - this.v * this.damping;
+        this.v += force * dt;
+        this.x += this.v * dt;
+        return this.x;
+    }
+}
+
+// 視線で瞳をずらす最大の幅（絵全体を 1 とした値）。瞳は白目とほぼ同じ大きさなので、
+// 大きくずらすと白目の端で瞳が切れ、白目をむいたように見える。上はまつ毛に隠れやすいので、さらに小さく
+const GAZE_X = 0.006;
+const GAZE_UP = 0.0028;
+const GAZE_DOWN = 0.004;
+
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+const smoothstep = (e0: number, e1: number, x: number) => {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+};
+
+const VS_SRC = `#version 300 es
+precision highp float;
+in vec2 a_pos;
+in vec2 a_uv;
+in vec2 a_maskUv;
+uniform vec2 u_scale;
+uniform vec2 u_offset;
+out vec2 v_uv;
+out vec2 v_maskUv;
+void main() {
+  vec2 centered = a_pos - vec2(0.5, 0.5);
+  gl_Position = vec4(centered.x * u_scale.x + u_offset.x, -centered.y * u_scale.y + u_offset.y, 0.0, 1.0);
+  v_uv = a_uv;
+  v_maskUv = a_maskUv;
+}
+`;
+
+// u_crop / u_maskCrop: 画像を切り出した範囲。絵全体での座標を、切り出した画像の中の座標に直す
+const FS_SRC = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+in vec2 v_maskUv;
+uniform sampler2D u_tex;
+uniform sampler2D u_maskTex;
+uniform vec4 u_crop;
+uniform vec4 u_maskCrop;
+uniform int u_useMask;
+uniform float u_alpha;
+out vec4 outColor;
+void main() {
+  vec2 uv = (v_uv - u_crop.xy) / u_crop.zw;
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) discard;
+  vec4 col = texture(u_tex, uv);
+  if (u_useMask == 1) {
+    vec2 muv = (v_maskUv - u_maskCrop.xy) / u_maskCrop.zw;
+    if (muv.x < 0.0 || muv.x > 1.0 || muv.y < 0.0 || muv.y > 1.0) discard;
+    col.a *= smoothstep(0.06, 0.32, texture(u_maskTex, muv).a);
+  }
+  col.a *= u_alpha;
+  if (col.a < 0.002) discard;
+  outColor = vec4(col.rgb * col.a, col.a);
+}
+`;
+
+function compileShader(gl: WebGL2RenderingContext, type: number, src: string) {
+    const sh = gl.createShader(type)!;
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh) ?? 'shader');
+    return sh;
+}
+
+function createProgram(gl: WebGL2RenderingContext) {
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compileShader(gl, gl.VERTEX_SHADER, VS_SRC));
+    gl.attachShader(prog, compileShader(gl, gl.FRAGMENT_SHADER, FS_SRC));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog) ?? 'program');
+    return prog;
+}
+
+function loadImage(url: string) {
+    return new Promise<HTMLImageElement>((resolve, reject) => {
+        const img = new Image();
+        img.decoding = 'async';
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error(`${url} を読み込めませんでした`));
+        img.src = url;
+    });
+}
+
+function createTexture(gl: WebGL2RenderingContext, img: HTMLImageElement) {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    return tex;
+}
+
+type Locs = Record<'a_pos' | 'a_uv' | 'a_maskUv', number>;
+
+function buildGridMesh(gl: WebGL2RenderingContext, nx: number, ny: number, bbox: number[], locs: Locs) {
+    // パーツの範囲より少し広く張る（変形して外へはみ出しても欠けない）
+    const pad = 0.08;
+    const x0 = clamp(bbox[0] - pad, 0, 1);
+    const y0 = clamp(bbox[1] - pad, 0, 1);
+    const x1 = clamp(bbox[2] + pad, 0, 1);
+    const y1 = clamp(bbox[3] + pad, 0, 1);
+
+    const numVerts = (nx + 1) * (ny + 1);
+    const restUV = new Float32Array(numVerts * 2);
+    let ptr = 0;
+    for (let iy = 0; iy <= ny; iy++) {
+        const v = lerp(y0, y1, iy / ny);
+        for (let ix = 0; ix <= nx; ix++) {
+            restUV[ptr++] = lerp(x0, x1, ix / nx);
+            restUV[ptr++] = v;
+        }
+    }
+    const indices: number[] = [];
+    for (let iy = 0; iy < ny; iy++) {
+        for (let ix = 0; ix < nx; ix++) {
+            const a = iy * (nx + 1) + ix;
+            const b = a + 1;
+            const c = a + (nx + 1);
+            const d = c + 1;
+            indices.push(a, b, c, b, d, c);
+        }
+    }
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    // 頂点ごとに [画面上の位置 xy, 画像の座標 uv, マスクの座標 uv]
+    const dynData = new Float32Array(numVerts * 6);
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, dynData.byteLength, gl.DYNAMIC_DRAW);
+    const stride = 6 * 4;
+    gl.enableVertexAttribArray(locs.a_pos);
+    gl.vertexAttribPointer(locs.a_pos, 2, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(locs.a_uv);
+    gl.vertexAttribPointer(locs.a_uv, 2, gl.FLOAT, false, stride, 8);
+    gl.enableVertexAttribArray(locs.a_maskUv);
+    gl.vertexAttribPointer(locs.a_maskUv, 2, gl.FLOAT, false, stride, 16);
+    const ebo = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ebo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), gl.STATIC_DRAW);
+    gl.bindVertexArray(null);
+    return { vao, vbo, numVerts, indexCount: indices.length, restUV, dynData };
+}
+
+type Layer = (typeof LAYER_DEFS)[number] & {
+    tex: WebGLTexture;
+    crop: number[];
+    maskTex: WebGLTexture | null;
+    maskCrop: number[] | null;
+    mesh: ReturnType<typeof buildGridMesh>;
+};
+
+export type HanakoPuppetOptions = {
+    rig: HanakoRig;
+    /** 画像の id（HANAKO_LAYER_IDS）から URL を引く */
+    textures: Record<string, string>;
+    expression?: Expression;
+    /** 絵がキャンバスに占める大きさ（2 でちょうど収まる） */
+    fitScale?: number;
+    /** 動いている間、毎コマ描く前に呼ぶ（dt は前のコマからの秒数）。口パクをここで決める */
+    beforeFrame?: (dt: number) => void;
+};
+
+export class HanakoPuppet {
+    readonly ready: Promise<void>;
+
+    private canvas: HTMLCanvasElement;
+    private gl: WebGL2RenderingContext;
+    private program: WebGLProgram;
+    private locs: Locs;
+    private u: Record<'scale' | 'offset' | 'tex' | 'maskTex' | 'crop' | 'maskCrop' | 'useMask' | 'alpha', WebGLUniformLocation | null>;
+    private rig: HanakoRig;
+    private fitScale: number;
+    private beforeFrame?: (dt: number) => void;
+    private aspect: number;
+    private cosT: number;
+    private sinT: number;
+    private layers: Layer[] = [];
+    private running = false;
+    private loaded = false;
+    private destroyed = false;
+    private rafId = 0;
+    private lastTime = 0;
+    private prevAX = 0;
+    private prevAY = 0;
+    private prevAZ = 0;
+    private cleanups: (() => void)[] = [];
+
+    private st = {
+        expression: 'closed' as Expression,
+        targetAngleX: 0,
+        targetAngleY: 0,
+        targetAngleZ: 0,
+        targetEyeX: 0,
+        targetEyeY: 0,
+        angleX: 0,
+        angleY: 0,
+        angleZ: 0,
+        eyeX: 0,
+        eyeY: 0,
+        eyeL: 1,
+        eyeR: 1,
+        mouth: 0,
+        breath: 0,
+        /** しゃべっている度合い（0〜1）。手や音符の動きを、なめらかに出し入れする */
+        talk: 0,
+        /** 外から口の開き（0〜1）を決めるとき。null なら表情に任せる */
+        externalMouth: null as number | null,
+        mouseX: 0,
+        mouseY: 0,
+        mouseMoved: false,
+        blinkTimer: 2.3,
+        blinkPhase: -1,
+        blinkDuration: 0.16,
+        doubleBlinkPending: false,
+        earTwitchTimer: 2.9,
+        earTwitchTargetL: 0,
+        earTwitchTargetR: 0,
+        earTwitchDecayL: 0,
+        earTwitchDecayR: 0,
+        reactionTimer: 0,
+        reactionType: null as 'wave' | 'happy' | null,
+    };
+
+    private springs = {
+        frontHairX: new Spring(76, 7.2),
+        frontHairY: new Spring(92, 8.8),
+        sideTailX: new Spring(38, 4.4),
+        earL: new Spring(130, 8.8),
+        earR: new Spring(138, 9.0),
+        ahoge: new Spring(92, 4.0),
+        leftArm: new Spring(64, 6.2),
+        fxBounce: new Spring(110, 5.2),
+        // 喜んだときに、体ごとぴょんと跳ねる（キャンバス上の高さ。上が正）
+        hop: new Spring(150, 8.5),
+    };
+
+    /** WebGL2 が使えないときは例外を投げる */
+    constructor(container: HTMLElement, options: HanakoPuppetOptions) {
+        this.rig = options.rig;
+        this.fitScale = options.fitScale ?? 1.92;
+        this.beforeFrame = options.beforeFrame;
+        this.st.expression = options.expression ?? 'closed';
+        this.st.mouth = this.st.expression === 'happy' || this.st.expression === 'wink' ? 1 : 0;
+
+        this.canvas = document.createElement('canvas');
+        const gl = this.canvas.getContext('webgl2', { alpha: true, antialias: true, premultipliedAlpha: true });
+        if (!gl) throw new Error('WebGL2 が使えません');
+        this.gl = gl;
+        this.canvas.style.cssText = 'display:block;width:100%;height:100%';
+        container.append(this.canvas);
+        this.cleanups.push(() => this.canvas.remove());
+
+        this.program = createProgram(gl);
+        this.locs = {
+            a_pos: gl.getAttribLocation(this.program, 'a_pos'),
+            a_uv: gl.getAttribLocation(this.program, 'a_uv'),
+            a_maskUv: gl.getAttribLocation(this.program, 'a_maskUv'),
+        };
+        const uni = (name: string) => gl.getUniformLocation(this.program, name);
+        this.u = {
+            scale: uni('u_scale'),
+            offset: uni('u_offset'),
+            tex: uni('u_tex'),
+            maskTex: uni('u_maskTex'),
+            crop: uni('u_crop'),
+            maskCrop: uni('u_maskCrop'),
+            useMask: uni('u_useMask'),
+            alpha: uni('u_alpha'),
+        };
+
+        this.aspect = this.rig.width / this.rig.height;
+        this.cosT = Math.cos(this.rig.headTiltRad);
+        this.sinT = Math.sin(this.rig.headTiltRad);
+
+        // ページのどこにマウスがあっても、そちらを向く
+        const onMove = (e: PointerEvent) => {
+            const rect = this.canvas.getBoundingClientRect();
+            if (!rect.width || !rect.height) return;
+            this.st.mouseX = clamp(((e.clientX - rect.left) / rect.width) * 2 - 1, -1.25, 1.25);
+            this.st.mouseY = clamp(((e.clientY - rect.top) / rect.height) * 2 - 1, -1.25, 1.25);
+            this.st.mouseMoved = true;
+        };
+        window.addEventListener('pointermove', onMove, { passive: true });
+        this.cleanups.push(() => window.removeEventListener('pointermove', onMove));
+
+        const ro = new ResizeObserver(() => this.resize());
+        ro.observe(container);
+        this.cleanups.push(() => ro.disconnect());
+
+        this.ready = this.load(options.textures);
+    }
+
+    private async load(urls: Record<string, string>) {
+        const gl = this.gl;
+        const textures: Record<string, WebGLTexture> = {};
+        await Promise.all(
+            LAYER_DEFS.map(async ({ id }) => {
+                const url = urls[id];
+                if (!url) throw new Error(`${id} の画像がありません`);
+                textures[id] = createTexture(gl, await loadImage(url));
+            }),
+        );
+        if (this.destroyed) return;
+        this.layers = LAYER_DEFS.map((def) => {
+            const info = this.rig.layers[def.id];
+            return {
+                ...def,
+                tex: textures[def.id],
+                crop: info.crop,
+                maskTex: def.maskId ? textures[def.maskId] : null,
+                maskCrop: def.maskId ? this.rig.layers[def.maskId].crop : null,
+                mesh: buildGridMesh(gl, def.gridX, def.gridY, info.bbox, this.locs),
+            };
+        });
+        this.loaded = true;
+        this.resize();
+        this.draw(0);
+    }
+
+    // ---- 外から操作する ----
+
+    /** 動かす・止める。止めている間は最後の絵のまま */
+    setRunning(running: boolean) {
+        if (this.running === running || this.destroyed) return;
+        this.running = running;
+        cancelAnimationFrame(this.rafId);
+        if (!running) return;
+        this.lastTime = performance.now();
+        const tick = (now: number) => {
+            const dt = Math.min((now - this.lastTime) / 1000, 0.05);
+            this.lastTime = now;
+            this.beforeFrame?.(dt);
+            this.draw(dt);
+            this.rafId = requestAnimationFrame(tick);
+        };
+        this.rafId = requestAnimationFrame(tick);
+    }
+
+    setExpression(expr: Expression) {
+        this.st.expression = expr;
+    }
+
+    /** 口の開き（0〜1）。音声に合わせて口パクさせるときに使う。null で表情に戻す */
+    setMouthOpen(value: number | null) {
+        this.st.externalMouth = value === null ? null : clamp(value, 0, 1);
+    }
+
+    triggerEarTwitch(left = true, right = true, power = 1.0) {
+        if (left) {
+            this.springs.earL.v += (Math.random() > 0.3 ? 1 : -1) * 5.8 * power;
+            this.st.earTwitchDecayL = 0.28;
+            this.st.earTwitchTargetL = 0.28 * power;
+        }
+        if (right) {
+            this.springs.earR.v += (Math.random() > 0.3 ? -1 : 1) * 5.8 * power;
+            this.st.earTwitchDecayR = 0.28;
+            this.st.earTwitchTargetR = -0.28 * power;
+        }
+        this.springs.ahoge.v += (Math.random() > 0.5 ? 1 : -1) * 8.0 * power;
+    }
+
+    /** wave: 手を振ってウインク / happy: 目を細めてにっこりし、ぴょんと跳ねる */
+    triggerReaction(type: 'wave' | 'happy' = 'wave') {
+        this.st.reactionType = type;
+        this.st.reactionTimer = type === 'wave' ? 0.85 : 1.1;
+        this.triggerEarTwitch(true, true, type === 'happy' ? 1.3 : 1.05);
+        this.springs.leftArm.v += type === 'wave' ? 6.5 : 3.5;
+        this.springs.fxBounce.v += 6.2;
+        // 跳ねている途中でもう一度押されたときは、上乗せしすぎない
+        if (type === 'happy') this.springs.hop.v = Math.min(Math.max(this.springs.hop.v, 0) + 1.4, 2.0);
+    }
+
+    /** 画面上の点（clientX / clientY）に、はなこが描かれているか */
+    hitTest(clientX: number, clientY: number) {
+        if (!this.loaded) return false;
+        const rect = this.canvas.getBoundingClientRect();
+        const px = Math.floor(((clientX - rect.left) / rect.width) * this.canvas.width);
+        const py = Math.floor((1 - (clientY - rect.top) / rect.height) * this.canvas.height);
+        if (px < 0 || py < 0 || px >= this.canvas.width || py >= this.canvas.height) return false;
+        // 描いた直後なら、preserveDrawingBuffer なしでも画素を読める
+        this.draw(0);
+        const pixel = new Uint8Array(4);
+        this.gl.readPixels(px, py, 1, 1, this.gl.RGBA, this.gl.UNSIGNED_BYTE, pixel);
+        return pixel[3] > 64;
+    }
+
+    destroy() {
+        this.destroyed = true;
+        this.setRunning(false);
+        for (const off of this.cleanups) off();
+        this.cleanups = [];
+        this.gl.getExtension('WEBGL_lose_context')?.loseContext();
+    }
+
+    private resize() {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        // getBoundingClientRect は CSS の scale を含んでしまう（登場前は縮めている）ので、レイアウト上の大きさを使う
+        const w = Math.max(1, Math.round(this.canvas.clientWidth * dpr));
+        const h = Math.max(1, Math.round(this.canvas.clientHeight * dpr));
+        if (this.canvas.width === w && this.canvas.height === h) return;
+        this.canvas.width = w;
+        this.canvas.height = h;
+        this.gl.viewport(0, 0, w, h);
+        // 大きさを変えるとキャンバスが消えるので、止めているときも描き直す
+        if (!this.running) this.draw(0);
+    }
+
+    // ---- メッシュの変形 ----
+    private deformLayer(layer: Layer, t: number) {
+        const { restUV, dynData, numVerts } = layer.mesh;
+        const ASPECT = this.aspect;
+        const INV_ASPECT = 1 / ASPECT;
+        const COS_T = this.cosT;
+        const SIN_T = this.sinT;
+        const P = this.rig.pivots;
+        const st = this.st;
+        const sp = this.springs;
+
+        const ax = st.angleX / 30.0;
+        const ay = st.angleY / 30.0;
+        const azRad = (st.angleZ * Math.PI) / 180.0;
+        const br = st.breath;
+
+        const rotateAspect = (x: number, y: number, px: number, py: number, rad: number): [number, number] => {
+            if (Math.abs(rad) < 1e-6) return [x, y];
+            const c = Math.cos(rad);
+            const s = Math.sin(rad);
+            const dx = (x - px) * ASPECT;
+            const dy = y - py;
+            return [px + (dx * c - dy * s) * INV_ASPECT, py + (dx * s + dy * c)];
+        };
+        // 顔の傾きに沿った座標（目や口を、顔の向きのまま縦に潰すため）
+        const toTiltedLocal = (x: number, y: number, cx: number, cy: number): [number, number] => {
+            const dx = (x - cx) * ASPECT;
+            const dy = y - cy;
+            return [dx * COS_T + dy * SIN_T, -dx * SIN_T + dy * COS_T];
+        };
+        const fromTiltedLocal = (lx: number, ly: number, cx: number, cy: number): [number, number] => {
+            const dx = lx * COS_T - ly * SIN_T;
+            const dy = lx * SIN_T + ly * COS_T;
+            return [cx + dx * INV_ASPECT, cy + dy];
+        };
+
+        const bodySwayX = ax * 0.011;
+        const bodyBreathY = -br * 0.009;
+        const headBaseRoll = azRad * 0.58;
+        const bodyRoll = azRad * 0.14;
+
+        const fhX = sp.frontHairX.x;
+        const fhY = sp.frontHairY.x;
+        const tailX = sp.sideTailX.x;
+        const earLRot = clamp(sp.earL.x, -0.24, 0.24);
+        const earRRot = clamp(sp.earR.x, -0.24, 0.24);
+        const ahogeRot = clamp(sp.ahoge.x, -0.34, 0.34);
+        const armSwing = clamp(sp.leftArm.x, -0.2, 0.2);
+        const fxPop = sp.fxBounce.x;
+        const talk = st.talk;
+
+        // 首の付け根。胴体の呼吸・揺れについていく（首と襟の間にすき間が出ない）
+        const neckUpperW = 1.0 - smoothstep(0.55, 0.98, P.neck[1]);
+        let neckPivX = P.neck[0] + bodySwayX * neckUpperW;
+        let neckPivY = P.neck[1] + bodyBreathY - ay * 0.005 * neckUpperW;
+        [neckPivX, neckPivY] = rotateAspect(neckPivX, neckPivY, 0.48, 0.96, bodyRoll * neckUpperW);
+        const neckDeltaX = neckPivX - P.neck[0];
+        const neckDeltaY = neckPivY - P.neck[1];
+
+        // 頭に乗っているパーツの共通の動き（首振りの遠近と、首を軸にした傾き）
+        const applyHeadBase = (u: number, v: number, depth: number, foreshorten: number): [number, number] => {
+            let x = u;
+            let y = v;
+            const dxH = x - P.head[0];
+            const dyH = y - P.head[1];
+            x = P.head[0] + dxH * (1.0 - Math.abs(ax) * foreshorten);
+            y = P.head[1] + dyH * (1.0 - Math.abs(ay) * foreshorten * 0.7);
+            x += dxH * (ay * (y - P.head[1]) * 0.14);
+            y += dyH * (ax * (x - P.head[0]) * 0.08);
+            x += ax * depth * 0.0135 + ax * 0.0055 + neckDeltaX;
+            y += -ay * depth * 0.0105 - ay * 0.0045 + neckDeltaY;
+            return rotateAspect(x, y, neckPivX, neckPivY, headBaseRoll);
+        };
+
+        const g = layer.group;
+        for (let i = 0; i < numVerts; i++) {
+            const u = restUV[i * 2];
+            const v = restUV[i * 2 + 1];
+            let x = u;
+            let y = v;
+            let texU = u;
+            let texV = v;
+
+            if (g === 'body') {
+                const anchor = 1.0 - smoothstep(0.86, 0.995, v);
+                const chestDist = Math.hypot((u - P.chest[0]) * 1.1, (v - P.chest[1]) * 1.3);
+                const chestInflate = Math.exp(-chestDist * chestDist * 6.0) * br;
+                x += (u - P.chest[0]) * chestInflate * 0.025 * anchor;
+                y += bodyBreathY * anchor - chestInflate * 0.007 * anchor;
+                const upperW = 1.0 - smoothstep(0.55, 0.98, v);
+                x += bodySwayX * upperW;
+                y -= ay * 0.005 * upperW;
+                // 右手のにぎりこぶしを小さく弾ませる
+                const fistMask = smoothstep(0.5, 0.65, u) * smoothstep(0.52, 0.72, v) * (1.0 - smoothstep(0.84, 0.94, v));
+                y += Math.sin(t * 2.2) * 0.003 * fistMask;
+                [x, y] = rotateAspect(x, y, 0.48, 0.96, bodyRoll * upperW);
+            } else if (g === 'back_hair') {
+                [x, y] = applyHeadBase(u, v, layer.depth, 0.035);
+                // 右のサイドテールは、ばねで遅れてなびく
+                const tailMask = smoothstep(0.56, 0.72, u) * smoothstep(0.32, 0.54, v);
+                const tailLen = clamp((v - 0.32) / 0.56, 0, 1.35);
+                const tailBreeze = Math.sin(t * 2.0 + v * 4.5) * 0.0065;
+                x += (tailX * 0.068 + tailBreeze) * tailMask * tailLen * tailLen;
+                y += Math.abs(tailX) * 0.007 * tailMask * tailLen;
+                const leftHairMask = (1.0 - smoothstep(0.28, 0.48, u)) * smoothstep(0.45, 0.7, v);
+                x += (tailX * 0.03 + Math.sin(t * 2.3 + v * 5.0) * 0.0035) * leftHairMask;
+            } else if (g === 'ear_left' || g === 'ear_right') {
+                const isL = g === 'ear_left';
+                const piv = isL ? P.earLeft : P.earRight;
+                let moodRot = 0;
+                if (st.expression === 'smile') moodRot = isL ? -0.1 : 0.1;
+                if (st.expression === 'wink') moodRot = isL ? 0.05 : -0.12;
+                const [ex0, ey0] = rotateAspect(u, v, piv[0], piv[1], (isL ? earLRot : earRRot) + moodRot);
+                [x, y] = applyHeadBase(ex0, ey0, layer.depth, 0.035);
+            } else if (g === 'ahoge') {
+                const idleBob = Math.sin(t * 3.2) * 0.055;
+                const [ax0, ay0] = rotateAspect(u, v, P.ahoge[0], P.ahoge[1], ahogeRot + idleBob);
+                [x, y] = applyHeadBase(ax0, ay0, layer.depth, 0.025);
+            } else if (g === 'face') {
+                [x, y] = applyHeadBase(u, v, layer.depth, 0.055);
+            } else if (g === 'eye_L' || g === 'eye_R' || g === 'iris_L' || g === 'iris_R') {
+                const isL = g === 'eye_L' || g === 'iris_L';
+                const ec = isL ? P.eyeLeft : P.eyeRight;
+                const open = isL ? st.eyeL : st.eyeR;
+                let [lx, ly] = toTiltedLocal(u, v, ec[0], ec[1]);
+                // 奥側の目は、横を向くと少し細く見える
+                const farCompress = isL ? Math.max(0, -ax) : Math.max(0, ax);
+                lx *= 1.0 - farCompress * 0.08;
+                ly = 0.011 + (ly - 0.011) * lerp(0.15, 1.0, clamp(open, 0, 1));
+                if (g === 'iris_L' || g === 'iris_R') {
+                    // 瞳は、貼る画像の側をずらして視線を動かす（マスクの白目は動かさない）
+                    const [lu, lv] = toTiltedLocal(u, v, ec[0], ec[1]);
+                    const gazeY = st.eyeY * (st.eyeY > 0 ? GAZE_UP : GAZE_DOWN);
+                    [texU, texV] = fromTiltedLocal(lu - st.eyeX * GAZE_X, lv + gazeY, ec[0], ec[1]);
+                }
+                [x, y] = applyHeadBase(...fromTiltedLocal(lx, ly, ec[0], ec[1]), layer.depth, 0.052);
+            } else if (g === 'closed_L' || g === 'closed_R') {
+                const isL = g === 'closed_L';
+                const ec = isL ? P.eyeLeft : P.eyeRight;
+                const open = isL ? st.eyeL : st.eyeR;
+                const [lx, ly] = toTiltedLocal(u, v, ec[0], ec[1]);
+                [x, y] = applyHeadBase(...fromTiltedLocal(lx, ly + (1.0 - open) * 0.002, ec[0], ec[1]), layer.depth, 0.052);
+            } else if (g === 'mouth_closed' || g === 'mouth_open') {
+                const mc = P.mouth;
+                let [lx, ly] = toTiltedLocal(u, v, mc[0], mc[1]);
+                if (g === 'mouth_open') {
+                    lx *= lerp(0.84, 1.04, st.mouth);
+                    ly *= lerp(0.28, 1.05, st.mouth);
+                } else {
+                    ly *= lerp(1.0, 0.72, st.mouth);
+                }
+                [x, y] = applyHeadBase(...fromTiltedLocal(lx, ly, mc[0], mc[1]), layer.depth, 0.052);
+            } else if (g === 'front_hair') {
+                [x, y] = applyHeadBase(u, v, layer.depth, 0.045);
+                const bangBend = smoothstep(0.16, 0.44, v);
+                const curlLower = smoothstep(0.42, 0.68, v);
+                const breeze = Math.sin(t * 2.3 + u * 5.5) * 0.0028;
+                x += (fhX * 0.03 + breeze) * (bangBend * 0.5 + curlLower * 1.1);
+                y += fhY * 0.011 * bangBend;
+            } else if (g === 'left_arm') {
+                // 口元に添えた左手。呼吸についていき、しゃべっている間はゆっくり大きめに揺れる。
+                // 口パクの1文字ごとに入り切りすると、けいれんしているように見えるので、talk でなめらかに出し入れする
+                const wave =
+                    st.reactionType === 'wave' && st.reactionTimer > 0
+                        ? Math.sin(t * 15.0) * 0.065 * smoothstep(0, 0.25, st.reactionTimer)
+                        : 0;
+                const idleArm = Math.sin(t * 1.85 + 0.6) * 0.018;
+                const talkGesture = (Math.sin(t * 3.4) * 0.022 + 0.012) * talk;
+                [x, y] = rotateAspect(u, v, P.leftArm[0], P.leftArm[1], armSwing * 0.35 + idleArm + wave + talkGesture);
+                x += bodySwayX * 0.85;
+                y += bodyBreathY * 0.95 - ay * 0.004;
+                [x, y] = rotateAspect(x, y, 0.48, 0.96, bodyRoll * 0.75);
+            } else if (g === 'fx_left' || g === 'fx_right') {
+                // 「！」と音符。ふわふわ浮かび、しゃべっている間は弾む
+                const isL = g === 'fx_left';
+                const piv = isL ? P.fxLeft : P.fxRight;
+                const bobY = Math.sin(t * (isL ? 3.2 : 2.7) + (isL ? 0 : 1.4)) * 0.009;
+                const bobRot = Math.sin(t * (isL ? 2.5 : 2.2) + (isL ? 0.5 : 2.0)) * 0.09;
+                const talkPulse = Math.sin(t * 6.0 + (isL ? 0 : 1.6)) * 0.05 * talk;
+                const sc = 1.0 + clamp(fxPop * 0.06 + talkPulse, -0.1, 0.24);
+                [x, y] = rotateAspect(piv[0] + (u - piv[0]) * sc, piv[1] + (v - piv[1]) * sc, piv[0], piv[1], bobRot);
+                x += ax * 0.01;
+                y += bobY - ay * 0.008 + bodyBreathY * 0.6;
+            }
+
+            const o = i * 6;
+            dynData[o] = x;
+            dynData[o + 1] = y;
+            dynData[o + 2] = texU;
+            dynData[o + 3] = texV;
+            dynData[o + 4] = u;
+            dynData[o + 5] = v;
+        }
+    }
+
+    private layerAlpha(g: Group) {
+        const st = this.st;
+        if (g === 'eye_L' || g === 'iris_L') return smoothstep(0.08, 0.32, st.eyeL);
+        if (g === 'eye_R' || g === 'iris_R') return smoothstep(0.08, 0.32, st.eyeR);
+        if (g === 'closed_L') return 1.0 - smoothstep(0.06, 0.34, st.eyeL);
+        if (g === 'closed_R') return 1.0 - smoothstep(0.06, 0.34, st.eyeR);
+        if (g === 'mouth_closed') return 1.0 - smoothstep(0.1, 0.42, st.mouth);
+        if (g === 'mouth_open') return smoothstep(0.08, 0.38, st.mouth);
+        return 1.0;
+    }
+
+    // ---- 1コマ進めて描く。dt = 0 なら今の姿勢のまま描き直す ----
+    private draw(dt: number) {
+        if (!this.loaded || this.destroyed) return;
+        const t = performance.now() / 1000;
+        const st = this.st;
+        const sp = this.springs;
+
+        st.breath = Math.sin(t * 1.9) * 0.5 + 0.5;
+
+        // マウスを動かしていなければ、ゆっくり見回す
+        const mx = st.mouseMoved ? st.mouseX : Math.sin(t * 0.65) * 0.35;
+        const my = st.mouseMoved ? st.mouseY : Math.sin(t * 0.48) * 0.22;
+        st.targetAngleX = clamp(mx * 20, -28, 28);
+        st.targetAngleY = clamp(-my * 16, -24, 24);
+        st.targetAngleZ = clamp(mx * -7.5 + Math.sin(t * 0.95) * 2.2, -22, 22);
+        st.targetEyeX = clamp(mx * 0.88, -1, 1);
+        st.targetEyeY = clamp(-my * 0.78, -1, 1);
+
+        let baseEyeL = 1.0;
+        let baseEyeR = 1.0;
+        let baseMouth = 1.0;
+        if (st.expression === 'smile') {
+            baseEyeL = 0.0;
+            baseEyeR = 0.0;
+            baseMouth = 0.0;
+        } else if (st.expression === 'closed') {
+            baseMouth = 0.0;
+        } else if (st.expression === 'wink') {
+            baseEyeR = 0.0;
+            st.targetAngleZ += 5.0;
+        } else if (st.expression === 'talk') {
+            baseMouth = clamp(Math.sin(t * 9.8) * 0.55 + Math.sin(t * 14.5) * 0.3 + Math.sin(t * 5.4) * 0.25, 0, 1);
+        }
+
+        if (st.reactionTimer > 0) {
+            st.reactionTimer = Math.max(0, st.reactionTimer - dt);
+            baseEyeL = st.reactionType === 'happy' ? 0.0 : 1.0;
+            baseEyeR = 0.0;
+            baseMouth = 1.0;
+        }
+        if (st.externalMouth !== null) baseMouth = st.externalMouth;
+
+        // まばたき（ときどき2回続けて）
+        let blinkMult = 1.0;
+        if (st.blinkPhase < 0) {
+            st.blinkTimer -= dt;
+            if (st.blinkTimer <= 0) {
+                st.blinkPhase = 0;
+                st.blinkDuration = 0.14 + Math.random() * 0.06;
+                st.doubleBlinkPending = Math.random() < 0.24;
+            }
+        } else {
+            st.blinkPhase += dt / st.blinkDuration;
+            if (st.blinkPhase >= 1.0) {
+                st.blinkPhase = -1;
+                st.blinkTimer = st.doubleBlinkPending ? 0.09 : 2.4 + Math.random() * 3.2;
+                st.doubleBlinkPending = false;
+            } else {
+                const p = st.blinkPhase;
+                blinkMult = p < 0.42 ? 1.0 - smoothstep(0.0, 0.42, p) : smoothstep(0.42, 1.0, p);
+            }
+        }
+
+        // ときどき耳がぴくっと動く
+        st.earTwitchTimer -= dt;
+        if (st.earTwitchTimer <= 0) {
+            const r = Math.random();
+            if (r < 0.4) this.triggerEarTwitch(true, false, 0.85);
+            else if (r < 0.8) this.triggerEarTwitch(false, true, 0.85);
+            else this.triggerEarTwitch(true, true, 0.95);
+            st.earTwitchTimer = 2.6 + Math.random() * 4.2;
+        }
+        if (st.earTwitchDecayL > 0) st.earTwitchDecayL = Math.max(0, st.earTwitchDecayL - dt);
+        else st.earTwitchTargetL = 0;
+        if (st.earTwitchDecayR > 0) st.earTwitchDecayR = Math.max(0, st.earTwitchDecayR - dt);
+        else st.earTwitchTargetR = 0;
+
+        const smoothK = 1.0 - Math.exp(-9.0 * dt);
+        const eyeK = 1.0 - Math.exp(-16.0 * dt);
+        const lidK = 1.0 - Math.exp(-28.0 * dt);
+        const mouthK = 1.0 - Math.exp(-20.0 * dt);
+        st.angleX = lerp(st.angleX, st.targetAngleX, smoothK);
+        st.angleY = lerp(st.angleY, st.targetAngleY, smoothK);
+        st.angleZ = lerp(st.angleZ, st.targetAngleZ, smoothK);
+        // 斜めを見るときも、上下左右の最大の幅を超えないよう、楕円の内側に収める
+        const gazeLen = Math.hypot(st.targetEyeX, st.targetEyeY);
+        if (gazeLen > 1) {
+            st.targetEyeX /= gazeLen;
+            st.targetEyeY /= gazeLen;
+        }
+        st.eyeX = lerp(st.eyeX, st.targetEyeX, eyeK);
+        st.eyeY = lerp(st.eyeY, st.targetEyeY, eyeK);
+        st.eyeL = lerp(st.eyeL, baseEyeL * blinkMult, lidK);
+        st.eyeR = lerp(st.eyeR, baseEyeR * blinkMult, lidK);
+        st.mouth = lerp(st.mouth, baseMouth, mouthK);
+        // 読み上げの間（外から口を動かしている間）は、ずっとしゃべっているものとする
+        const talking = st.expression === 'talk' || st.externalMouth !== null;
+        st.talk = lerp(st.talk, talking ? 1 : 0, 1.0 - Math.exp(-3.0 * dt));
+
+        // 首を振った速さで、髪・耳・アホ毛をばねで揺らす
+        const inv = 1 / Math.max(dt, 0.001);
+        const velX = dt > 0 ? ((st.angleX - this.prevAX) * inv) / 30.0 : 0;
+        const velY = dt > 0 ? ((st.angleY - this.prevAY) * inv) / 30.0 : 0;
+        const velZ = dt > 0 ? ((st.angleZ - this.prevAZ) * inv) / 25.0 : 0;
+        this.prevAX = st.angleX;
+        this.prevAY = st.angleY;
+        this.prevAZ = st.angleZ;
+        const tiltPull = Math.sin((st.angleZ * Math.PI) / 180.0);
+        sp.frontHairX.step(-tiltPull * 0.55, dt, (-velX * 0.45 - velZ * 0.55) * dt * 18);
+        sp.frontHairY.step(st.angleY * 0.012, dt, -velY * 0.35 * dt * 14);
+        sp.sideTailX.step(-tiltPull * 1.25, dt, (-velX * 0.72 - velZ * 0.95) * dt * 22);
+        sp.earL.step(st.earTwitchTargetL + tiltPull * 0.14, dt, (-velZ * 0.45 + velY * 0.25) * dt * 10);
+        sp.earR.step(st.earTwitchTargetR + tiltPull * 0.14, dt, (-velZ * 0.45 - velY * 0.25) * dt * 10);
+        sp.ahoge.step(-tiltPull * 0.38, dt, (-velX * 0.9 - velZ * 1.25) * dt * 22);
+        sp.leftArm.step(tiltPull * 0.18, dt, -velX * 0.25 * dt * 10);
+        sp.fxBounce.step(0, dt, 0);
+        sp.hop.step(0, dt, 0);
+
+        // ---- 描画 ----
+        const gl = this.gl;
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.useProgram(this.program);
+
+        // 絵の縦横比を保ったまま、キャンバスに収める
+        const viewAspect = this.canvas.width / Math.max(this.canvas.height, 1);
+        const fit = this.fitScale;
+        let scaleY = fit;
+        let scaleX = (scaleY * this.aspect) / viewAspect;
+        if (scaleX > fit) {
+            scaleY *= fit / scaleX;
+            scaleX = fit;
+        }
+        gl.uniform2f(this.u.scale, scaleX, scaleY);
+        gl.uniform2f(this.u.offset, 0, sp.hop.x);
+        gl.uniform1i(this.u.tex, 0);
+        gl.uniform1i(this.u.maskTex, 1);
+
+        for (const layer of this.layers) {
+            const alpha = this.layerAlpha(layer.group);
+            if (alpha <= 0.002) continue;
+            this.deformLayer(layer, t);
+
+            gl.bindVertexArray(layer.mesh.vao);
+            gl.bindBuffer(gl.ARRAY_BUFFER, layer.mesh.vbo);
+            gl.bufferSubData(gl.ARRAY_BUFFER, 0, layer.mesh.dynData);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, layer.tex);
+            gl.uniform4fv(this.u.crop, layer.crop);
+            if (layer.maskTex && layer.maskCrop) {
+                gl.activeTexture(gl.TEXTURE1);
+                gl.bindTexture(gl.TEXTURE_2D, layer.maskTex);
+                gl.uniform4fv(this.u.maskCrop, layer.maskCrop);
+                gl.uniform1i(this.u.useMask, 1);
+            } else {
+                gl.uniform1i(this.u.useMask, 0);
+            }
+            gl.uniform1f(this.u.alpha, alpha);
+            gl.drawElements(gl.TRIANGLES, layer.mesh.indexCount, gl.UNSIGNED_SHORT, 0);
+        }
+        gl.bindVertexArray(null);
+    }
+}
