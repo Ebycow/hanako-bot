@@ -1,26 +1,22 @@
-// 通話デモで動かすはなこ（パーツ分けしたパペット）の画像を、サイト用に軽くする。
-// パーツ分けの書き出し（20枚の透過PNG と rig_meta.json）を読み、
-// 縮小 → 透明な余白を切り落とし → WebP にして、src/assets/puppet/hanako/ に置く。
+// 動かすはなこ（パーツ分けしたパペット）の画像を、サイト用に軽くする。
+// パーツ分けの書き出し（透過PNG と rig_meta.json）を読み、
+// 縮小 → 透明な余白を切り落とし → WebP にして、出力先に置く。
 //
 // 使い方:
-//     node tools/puppet/make-assets.mjs <書き出しのフォルダ> [出力先]
+//     node tools/puppet/make-assets.mjs <書き出しのフォルダ> <出力先> <横幅>
+//
+// 横幅は、表示する大きさ（高解像度の画面では2倍）に合わせる。高さは元の絵の縦横比から決める。
 //
 // 考え方とハマりどころは README.md を参照。
 import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { basename, join } from 'node:path';
 import sharp from 'sharp';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const [src, out = join(here, '../../src/assets/puppet/hanako')] = process.argv.slice(2);
-if (!src) {
-    console.error('使い方: node tools/puppet/make-assets.mjs <書き出しのフォルダ> [出力先]');
+const [src, out, width] = process.argv.slice(2);
+if (!src || !out || !Number(width)) {
+    console.error('使い方: node tools/puppet/make-assets.mjs <書き出しのフォルダ> <出力先> <横幅>');
     process.exit(1);
 }
-
-// 表示は横 250px くらい（高解像度の画面で 500px）なので、元の 960×1280 の半分で足りる
-const W = 480;
-const H = 640;
 // これより薄い画素は見えないノイズとして、余白の判定から外す（不透明度 1% ≒ 3/255）
 const ALPHA_MIN = 3;
 // 切り落とした端で、線形補間が隣の画素を拾っても欠けないよう、少し余白を残す
@@ -28,6 +24,8 @@ const PAD = 2;
 const QUALITY = 85;
 
 const meta = JSON.parse(readFileSync(join(src, 'rig_meta.json'), 'utf8'));
+const W = Math.round(Number(width));
+const H = Math.round((W * meta.webHeight) / meta.webWidth);
 const round = (v) => Math.round(v * 1e5) / 1e5;
 
 rmSync(out, { recursive: true, force: true });

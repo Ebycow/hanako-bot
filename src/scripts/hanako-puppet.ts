@@ -1,6 +1,7 @@
 // はなこをパペットアニメーションで動かす（WebGL2、ライブラリなし）。
 // パーツ分けした透過画像を、格子状のメッシュに貼って変形させ、首振り・まばたき・口パク・髪や耳の揺れを付ける。
 // パーツ分けの書き出しに付いていた組み込み用のウィジェット（hanako-widget.js）を、サイトで使う機能だけにして移したもの。
+// 絵は2種類（モデル）ある。cheer: 口元に手を添えて呼びかける（通話デモ）/ hug: クッションを抱きしめる（トップのヒーロー）
 // 画像は tools/puppet/make-assets.mjs で、透明な余白を切り落として WebP にしている（rig.json の crop）
 
 /** rig.json の中身。座標はどれも、元の絵全体を 0〜1 とした値 */
@@ -9,21 +10,8 @@ export type HanakoRig = {
     height: number;
     /** 絵の中で、顔がもともと傾いている角度 */
     headTiltRad: number;
-    pivots: Record<
-        | 'neck'
-        | 'head'
-        | 'earLeft'
-        | 'earRight'
-        | 'ahoge'
-        | 'eyeLeft'
-        | 'eyeRight'
-        | 'mouth'
-        | 'chest'
-        | 'leftArm'
-        | 'fxLeft'
-        | 'fxRight',
-        number[]
-    >;
+    /** 動かすときの軸。neck・head・eyeLeft など。モデルによって、手やエフェクトの軸が増える */
+    pivots: Record<string, number[]>;
     layers: Record<
         string,
         {
@@ -36,6 +24,8 @@ export type HanakoRig = {
 };
 
 export type Expression = 'happy' | 'smile' | 'closed' | 'wink' | 'talk';
+/** wave: 手を振ってウインク / happy: 目を細めてにっこり / hug: 目を細めて、クッションをぎゅっと抱きしめる */
+export type Reaction = 'wave' | 'happy' | 'hug';
 
 type Group =
     | 'back_hair'
@@ -55,15 +45,26 @@ type Group =
     | 'front_hair'
     | 'left_arm'
     | 'fx_left'
-    | 'fx_right';
+    | 'fx_right'
+    | 'fx_rings'
+    | 'fx_chat_tl'
+    | 'fx_chat_br'
+    | 'fx_wave_l'
+    | 'fx_wave_br'
+    | 'fx_speaker_r'
+    | 'fx_sparkle_r';
 
-// 奥から順に描く。depth は首を振ったときのずれ方（手前ほど大きく動く）、grid はメッシュの細かさ
-const LAYER_DEFS: { id: string; group: Group; depth: number; gridX: number; gridY: number; maskId?: string }[] = [
+export type PuppetModel = 'cheer' | 'hug';
+type LayerDef = { id: string; group: Group; depth: number; gridX: number; gridY: number; maskId?: string };
+
+// 奥から順に描く。depth は首を振ったときのずれ方（手前ほど大きく動く）、grid はメッシュの細かさ。
+// ここまではどちらのモデルにもある、頭と体のパーツ
+const HEAD_BODY_LAYERS: LayerDef[] = [
     { id: 'back_hair', group: 'back_hair', depth: -0.34, gridX: 22, gridY: 28 },
     { id: 'ear_left', group: 'ear_left', depth: -0.06, gridX: 12, gridY: 12 },
     { id: 'ear_right', group: 'ear_right', depth: -0.06, gridX: 12, gridY: 12 },
     { id: 'ahoge', group: 'ahoge', depth: 0.24, gridX: 10, gridY: 12 },
-    { id: 'body', group: 'body', depth: -0.25, gridX: 20, gridY: 24 },
+    { id: 'body', group: 'body', depth: -0.25, gridX: 22, gridY: 26 },
     { id: 'face_skin', group: 'face', depth: 0.0, gridX: 18, gridY: 20 },
     { id: 'eye_sclera_L', group: 'eye_L', depth: 0.3, gridX: 10, gridY: 10 },
     { id: 'eye_sclera_R', group: 'eye_R', depth: 0.3, gridX: 10, gridY: 10 },
@@ -77,13 +78,49 @@ const LAYER_DEFS: { id: string; group: Group; depth: number; gridX: number; grid
     { id: 'mouth_closed', group: 'mouth_closed', depth: 0.34, gridX: 8, gridY: 8 },
     { id: 'mouth_open', group: 'mouth_open', depth: 0.34, gridX: 8, gridY: 8 },
     { id: 'front_hair', group: 'front_hair', depth: 0.42, gridX: 22, gridY: 26 },
-    { id: 'left_arm', group: 'left_arm', depth: 0.54, gridX: 14, gridY: 18 },
-    { id: 'fx_left', group: 'fx_left', depth: 0.65, gridX: 6, gridY: 6 },
-    { id: 'fx_right', group: 'fx_right', depth: 0.65, gridX: 6, gridY: 6 },
 ];
 
-/** 読み込む画像の id の一覧（[id].webp） */
-export const HANAKO_LAYER_IDS = LAYER_DEFS.map((d) => d.id);
+type ModelDef = {
+    layers: LayerDef[];
+    /** 視線で瞳をずらす最大の幅（絵全体を 1 とした値）。瞳は白目とほぼ同じ大きさなので、
+        大きくずらすと白目の端で瞳が切れ、白目をむいたように見える。上はまつ毛に隠れやすいので、さらに小さく */
+    gaze: { x: number; up: number; down: number };
+    /** 口を開ききったときの、元の絵の口に対する大きさ */
+    mouthOpen: { x: number; y: number };
+    /** 笑顔の閉じ目を、顔の傾きに沿って下げる量（絵の高さを 1 とした値）。
+        パーツ分けで描かれた閉じ目は、開いた目の上まぶたの高さにあって高く見えるので、開いた目の中ほどまで下げる */
+    closedEyeDrop: number;
+};
+
+const MODELS: Record<PuppetModel, ModelDef> = {
+    cheer: {
+        layers: [
+            ...HEAD_BODY_LAYERS,
+            { id: 'left_arm', group: 'left_arm', depth: 0.54, gridX: 14, gridY: 18 },
+            { id: 'fx_left', group: 'fx_left', depth: 0.65, gridX: 6, gridY: 6 },
+            { id: 'fx_right', group: 'fx_right', depth: 0.65, gridX: 6, gridY: 6 },
+        ],
+        gaze: { x: 0.006, up: 0.0028, down: 0.004 },
+        mouthOpen: { x: 1.04, y: 1.05 },
+        closedEyeDrop: 0.004,
+    },
+    hug: {
+        layers: [
+            ...HEAD_BODY_LAYERS,
+            { id: 'fx_rings', group: 'fx_rings', depth: 0.56, gridX: 16, gridY: 18 },
+            { id: 'fx_chat_tl', group: 'fx_chat_tl', depth: 0.68, gridX: 6, gridY: 6 },
+            { id: 'fx_wave_l', group: 'fx_wave_l', depth: 0.68, gridX: 8, gridY: 8 },
+            { id: 'fx_speaker_r', group: 'fx_speaker_r', depth: 0.68, gridX: 6, gridY: 6 },
+            { id: 'fx_sparkle_r', group: 'fx_sparkle_r', depth: 0.7, gridX: 4, gridY: 4 },
+            { id: 'fx_chat_br', group: 'fx_chat_br', depth: 0.68, gridX: 6, gridY: 6 },
+            { id: 'fx_wave_br', group: 'fx_wave_br', depth: 0.68, gridX: 8, gridY: 8 },
+        ],
+        gaze: { x: 0.0055, up: 0.0026, down: 0.0036 },
+        // この絵の口はもともと小さいので、大きめに開く
+        mouthOpen: { x: 1.08, y: 1.25 },
+        closedEyeDrop: 0.01,
+    },
+};
 
 class Spring {
     x = 0;
@@ -100,12 +137,6 @@ class Spring {
         return this.x;
     }
 }
-
-// 視線で瞳をずらす最大の幅（絵全体を 1 とした値）。瞳は白目とほぼ同じ大きさなので、
-// 大きくずらすと白目の端で瞳が切れ、白目をむいたように見える。上はまつ毛に隠れやすいので、さらに小さく
-const GAZE_X = 0.006;
-const GAZE_UP = 0.0028;
-const GAZE_DOWN = 0.004;
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
@@ -249,7 +280,7 @@ function buildGridMesh(gl: WebGL2RenderingContext, nx: number, ny: number, bbox:
     return { vao, vbo, numVerts, indexCount: indices.length, restUV, dynData };
 }
 
-type Layer = (typeof LAYER_DEFS)[number] & {
+type Layer = LayerDef & {
     tex: WebGLTexture;
     crop: number[];
     maskTex: WebGLTexture | null;
@@ -258,8 +289,9 @@ type Layer = (typeof LAYER_DEFS)[number] & {
 };
 
 export type HanakoPuppetOptions = {
+    model: PuppetModel;
     rig: HanakoRig;
-    /** 画像の id（HANAKO_LAYER_IDS）から URL を引く */
+    /** パーツの id（ファイル名から拡張子を除いたもの）から、画像の URL を引く */
     textures: Record<string, string>;
     expression?: Expression;
     /** 絵がキャンバスに占める大きさ（2 でちょうど収まる） */
@@ -277,6 +309,8 @@ export class HanakoPuppet {
     private locs: Locs;
     private u: Record<'scale' | 'offset' | 'tex' | 'maskTex' | 'crop' | 'maskCrop' | 'useMask' | 'alpha', WebGLUniformLocation | null>;
     private rig: HanakoRig;
+    private model: ModelDef;
+    private isHug: boolean;
     private fitScale: number;
     private beforeFrame?: (dt: number) => void;
     private aspect: number;
@@ -311,6 +345,8 @@ export class HanakoPuppet {
         breath: 0,
         /** しゃべっている度合い（0〜1）。手や音符の動きを、なめらかに出し入れする */
         talk: 0,
+        /** 音波のバーを揺らす位相。しゃべると速く進む（速さを急に変えても、バーが跳ばない） */
+        wavePhase: 0,
         /** 外から口の開き（0〜1）を決めるとき。null なら表情に任せる */
         externalMouth: null as number | null,
         mouseX: 0,
@@ -326,7 +362,7 @@ export class HanakoPuppet {
         earTwitchDecayL: 0,
         earTwitchDecayR: 0,
         reactionTimer: 0,
-        reactionType: null as 'wave' | 'happy' | null,
+        reactionType: null as Reaction | null,
     };
 
     private springs = {
@@ -338,6 +374,8 @@ export class HanakoPuppet {
         ahoge: new Spring(92, 4.0),
         leftArm: new Spring(64, 6.2),
         fxBounce: new Spring(110, 5.2),
+        // クッションをぎゅっと抱く（hug）
+        plushSquish: new Spring(90, 5.4),
         // 喜んだときに、体ごとぴょんと跳ねる（キャンバス上の高さ。上が正）
         hop: new Spring(150, 8.5),
     };
@@ -345,6 +383,8 @@ export class HanakoPuppet {
     /** WebGL2 が使えないときは例外を投げる */
     constructor(container: HTMLElement, options: HanakoPuppetOptions) {
         this.rig = options.rig;
+        this.model = MODELS[options.model];
+        this.isHug = options.model === 'hug';
         this.fitScale = options.fitScale ?? 1.92;
         this.beforeFrame = options.beforeFrame;
         this.st.expression = options.expression ?? 'closed';
@@ -402,14 +442,14 @@ export class HanakoPuppet {
         const gl = this.gl;
         const textures: Record<string, WebGLTexture> = {};
         await Promise.all(
-            LAYER_DEFS.map(async ({ id }) => {
+            this.model.layers.map(async ({ id }) => {
                 const url = urls[id];
                 if (!url) throw new Error(`${id} の画像がありません`);
                 textures[id] = createTexture(gl, await loadImage(url));
             }),
         );
         if (this.destroyed) return;
-        this.layers = LAYER_DEFS.map((def) => {
+        this.layers = this.model.layers.map((def) => {
             const info = this.rig.layers[def.id];
             return {
                 ...def,
@@ -467,15 +507,17 @@ export class HanakoPuppet {
         this.springs.ahoge.v += (Math.random() > 0.5 ? 1 : -1) * 8.0 * power;
     }
 
-    /** wave: 手を振ってウインク / happy: 目を細めてにっこりし、ぴょんと跳ねる */
-    triggerReaction(type: 'wave' | 'happy' = 'wave') {
+    /** 喜ぶ（happy・hug）ときは、ぴょんと跳ねる */
+    triggerReaction(type: Reaction = 'wave') {
+        const joy = type !== 'wave';
         this.st.reactionType = type;
-        this.st.reactionTimer = type === 'wave' ? 0.85 : 1.1;
-        this.triggerEarTwitch(true, true, type === 'happy' ? 1.3 : 1.05);
+        this.st.reactionTimer = joy ? 1.1 : 0.85;
+        this.triggerEarTwitch(true, true, joy ? 1.3 : 1.05);
         this.springs.leftArm.v += type === 'wave' ? 6.5 : 3.5;
+        this.springs.plushSquish.v += type === 'hug' ? 7.5 : 3.5;
         this.springs.fxBounce.v += 6.2;
         // 跳ねている途中でもう一度押されたときは、上乗せしすぎない
-        if (type === 'happy') this.springs.hop.v = Math.min(Math.max(this.springs.hop.v, 0) + 1.4, 2.0);
+        if (joy) this.springs.hop.v = Math.min(Math.max(this.springs.hop.v, 0) + 1.4, 2.0);
     }
 
     /** 画面上の点（clientX / clientY）に、はなこが描かれているか */
@@ -563,6 +605,10 @@ export class HanakoPuppet {
         const armSwing = clamp(sp.leftArm.x, -0.2, 0.2);
         const fxPop = sp.fxBounce.x;
         const talk = st.talk;
+        // 声の大きさの代わり（音波やスピーカーを、口の開きに合わせて大きくする）
+        const voice = st.mouth * talk;
+        const squish = clamp(sp.plushSquish.x, -0.45, 0.45);
+        const isHug = this.isHug;
 
         // 首の付け根。胴体の呼吸・揺れについていく（首と襟の間にすき間が出ない）
         const neckUpperW = 1.0 - smoothstep(0.55, 0.98, P.neck[1]);
@@ -605,9 +651,20 @@ export class HanakoPuppet {
                 const upperW = 1.0 - smoothstep(0.55, 0.98, v);
                 x += bodySwayX * upperW;
                 y -= ay * 0.005 * upperW;
-                // 右手のにぎりこぶしを小さく弾ませる
-                const fistMask = smoothstep(0.5, 0.65, u) * smoothstep(0.52, 0.72, v) * (1.0 - smoothstep(0.84, 0.94, v));
-                y += Math.sin(t * 2.2) * 0.003 * fistMask;
+                if (isHug) {
+                    // 抱えたクッションを、呼吸に合わせてふにっと、喜ぶとぎゅっと潰す
+                    const pdx = u - P.plushie[0];
+                    const pdy = v - P.plushie[1];
+                    const pDist = Math.hypot(pdx * 1.3, pdy * 1.6);
+                    const pWeight = Math.exp(-pDist * pDist * 9.0);
+                    const hugPulse = squish * 0.095 + Math.sin(t * 1.9 + 0.5) * 0.014 * br;
+                    x += pdx * hugPulse * pWeight;
+                    y -= pdy * hugPulse * 0.85 * pWeight + hugPulse * 0.018 * pWeight;
+                } else {
+                    // 右手のにぎりこぶしを小さく弾ませる
+                    const fistMask = smoothstep(0.5, 0.65, u) * smoothstep(0.52, 0.72, v) * (1.0 - smoothstep(0.84, 0.94, v));
+                    y += Math.sin(t * 2.2) * 0.003 * fistMask;
+                }
                 [x, y] = rotateAspect(x, y, 0.48, 0.96, bodyRoll * upperW);
             } else if (g === 'back_hair') {
                 [x, y] = applyHeadBase(u, v, layer.depth, 0.035);
@@ -617,13 +674,17 @@ export class HanakoPuppet {
                 const tailBreeze = Math.sin(t * 2.0 + v * 4.5) * 0.0065;
                 x += (tailX * 0.068 + tailBreeze) * tailMask * tailLen * tailLen;
                 y += Math.abs(tailX) * 0.007 * tailMask * tailLen;
-                const leftHairMask = (1.0 - smoothstep(0.28, 0.48, u)) * smoothstep(0.45, 0.7, v);
-                x += (tailX * 0.03 + Math.sin(t * 2.3 + v * 5.0) * 0.0035) * leftHairMask;
+                // 左下の髪先も、やわらかく揺らす（hug は髪先が長く、下まで巻いている）
+                const leftHairMask = isHug
+                    ? (1.0 - smoothstep(0.32, 0.6, u)) * smoothstep(0.48, 0.82, v)
+                    : (1.0 - smoothstep(0.28, 0.48, u)) * smoothstep(0.45, 0.7, v);
+                x += (tailX * (isHug ? 0.038 : 0.03) + Math.sin(t * 2.3 + v * 5.0) * (isHug ? 0.0045 : 0.0035)) * leftHairMask;
             } else if (g === 'ear_left' || g === 'ear_right') {
                 const isL = g === 'ear_left';
                 const piv = isL ? P.earLeft : P.earRight;
                 let moodRot = 0;
-                if (st.expression === 'smile') moodRot = isL ? -0.1 : 0.1;
+                // にっこりしたときや、抱きしめて喜ぶときは、耳を少し外へ開く
+                if (st.expression === 'smile' || (st.reactionType === 'hug' && st.reactionTimer > 0)) moodRot = isL ? -0.1 : 0.1;
                 if (st.expression === 'wink') moodRot = isL ? 0.05 : -0.12;
                 const [ex0, ey0] = rotateAspect(u, v, piv[0], piv[1], (isL ? earLRot : earRRot) + moodRot);
                 [x, y] = applyHeadBase(ex0, ey0, layer.depth, 0.035);
@@ -645,8 +706,9 @@ export class HanakoPuppet {
                 if (g === 'iris_L' || g === 'iris_R') {
                     // 瞳は、貼る画像の側をずらして視線を動かす（マスクの白目は動かさない）
                     const [lu, lv] = toTiltedLocal(u, v, ec[0], ec[1]);
-                    const gazeY = st.eyeY * (st.eyeY > 0 ? GAZE_UP : GAZE_DOWN);
-                    [texU, texV] = fromTiltedLocal(lu - st.eyeX * GAZE_X, lv + gazeY, ec[0], ec[1]);
+                    const gaze = this.model.gaze;
+                    const gazeY = st.eyeY * (st.eyeY > 0 ? gaze.up : gaze.down);
+                    [texU, texV] = fromTiltedLocal(lu - st.eyeX * gaze.x, lv + gazeY, ec[0], ec[1]);
                 }
                 [x, y] = applyHeadBase(...fromTiltedLocal(lx, ly, ec[0], ec[1]), layer.depth, 0.052);
             } else if (g === 'closed_L' || g === 'closed_R') {
@@ -654,13 +716,13 @@ export class HanakoPuppet {
                 const ec = isL ? P.eyeLeft : P.eyeRight;
                 const open = isL ? st.eyeL : st.eyeR;
                 const [lx, ly] = toTiltedLocal(u, v, ec[0], ec[1]);
-                [x, y] = applyHeadBase(...fromTiltedLocal(lx, ly + (1.0 - open) * 0.002, ec[0], ec[1]), layer.depth, 0.052);
+                [x, y] = applyHeadBase(...fromTiltedLocal(lx, ly + (1.0 - open) * 0.002 + this.model.closedEyeDrop, ec[0], ec[1]), layer.depth, 0.052);
             } else if (g === 'mouth_closed' || g === 'mouth_open') {
                 const mc = P.mouth;
                 let [lx, ly] = toTiltedLocal(u, v, mc[0], mc[1]);
                 if (g === 'mouth_open') {
-                    lx *= lerp(0.84, 1.04, st.mouth);
-                    ly *= lerp(0.28, 1.05, st.mouth);
+                    lx *= lerp(0.84, this.model.mouthOpen.x, st.mouth);
+                    ly *= lerp(0.28, this.model.mouthOpen.y, st.mouth);
                 } else {
                     ly *= lerp(1.0, 0.72, st.mouth);
                 }
@@ -696,6 +758,48 @@ export class HanakoPuppet {
                 [x, y] = rotateAspect(piv[0] + (u - piv[0]) * sc, piv[1] + (v - piv[1]) * sc, piv[0], piv[1], bobRot);
                 x += ax * 0.01;
                 y += bobY - ay * 0.008 + bodyBreathY * 0.6;
+            } else if (g === 'fx_chat_tl' || g === 'fx_chat_br') {
+                // チャットの吹き出し。ふわふわ浮かび、しゃべると少しふくらむ
+                const isTL = g === 'fx_chat_tl';
+                const piv = isTL ? P.fxChatTL : P.fxChatBR;
+                const bobY = Math.sin(t * (isTL ? 2.4 : 2.1) + (isTL ? 0.2 : 2.5)) * 0.0085;
+                const bobRot = Math.sin(t * (isTL ? 1.8 : 1.6) + (isTL ? 0 : 1.7)) * 0.055;
+                const sc = 1.0 + clamp(fxPop * 0.045 + voice * 0.04, -0.06, 0.16);
+                [x, y] = rotateAspect(piv[0] + (u - piv[0]) * sc, piv[1] + (v - piv[1]) * sc, piv[0], piv[1], bobRot);
+                x += ax * 0.011;
+                y += bobY - ay * 0.008 + bodyBreathY * 0.5;
+            } else if (g === 'fx_wave_l' || g === 'fx_wave_br') {
+                // 音波のバー。横の位置ごとに位相をずらして伸び縮みさせ、しゃべると速く大きく動く
+                const isL = g === 'fx_wave_l';
+                const piv = isL ? P.fxWaveL : P.fxWaveBR;
+                const bobY = Math.sin(t * 2.6 + (isL ? 1.1 : 3.2)) * 0.006;
+                const phase = (u - piv[0]) * 52.0 + st.wavePhase + (isL ? 0 : 2.1);
+                const eq = lerp(0.075, 0.14, talk) + voice * 0.34;
+                const barScaleY = 1.0 + Math.sin(phase) * eq + fxPop * 0.05;
+                x = u + ax * 0.011;
+                y = piv[1] + (v - piv[1]) * barScaleY + bobY - ay * 0.007 + bodyBreathY * 0.5;
+            } else if (g === 'fx_speaker_r') {
+                // スピーカー。しゃべっている間は、声に合わせてふくらんで小さく揺れる
+                const piv = P.fxSpeakerR;
+                const bobY = Math.sin(t * 2.3 + 0.9) * 0.0075;
+                const pulse = Math.sin(t * 9.0) * 0.03 * talk * (0.4 + voice);
+                const sc = 1.0 + clamp(fxPop * 0.055 + voice * 0.1 + pulse, -0.08, 0.22);
+                const rot = Math.sin(t * 2.0 + 1.1) * 0.05 + pulse * 0.6;
+                [x, y] = rotateAspect(piv[0] + (u - piv[0]) * sc, piv[1] + (v - piv[1]) * sc, piv[0], piv[1], rot);
+                x += ax * 0.012;
+                y += bobY - ay * 0.008 + bodyBreathY * 0.5;
+            } else if (g === 'fx_sparkle_r') {
+                // キラキラ。またたきながら、くるっと揺れる
+                const piv = P.fxSparkleR;
+                const twinkle = 1.0 + Math.sin(t * 4.8) * 0.18 + clamp(fxPop * 0.08, -0.1, 0.25);
+                const spin = Math.sin(t * 2.2) * 0.24;
+                [x, y] = rotateAspect(piv[0] + (u - piv[0]) * twinkle, piv[1] + (v - piv[1]) * twinkle, piv[0], piv[1], spin);
+                x += ax * 0.013;
+                y += Math.sin(t * 3.1) * 0.006 - ay * 0.008;
+            } else if (g === 'fx_rings') {
+                // クッションと袖のまわりを回る光の帯と玉。ゆらゆら漂う
+                x = u + Math.sin(t * 1.7 + v * 6.0) * 0.0055 + bodySwayX * 0.8 + ax * 0.008;
+                y = v + Math.cos(t * 1.9 + u * 5.0) * 0.0065 + bodyBreathY * 0.85 - ay * 0.005;
             }
 
             const o = i * 6;
@@ -755,9 +859,10 @@ export class HanakoPuppet {
 
         if (st.reactionTimer > 0) {
             st.reactionTimer = Math.max(0, st.reactionTimer - dt);
-            baseEyeL = st.reactionType === 'happy' ? 0.0 : 1.0;
+            baseEyeL = st.reactionType === 'wave' ? 1.0 : 0.0;
             baseEyeR = 0.0;
-            baseMouth = 1.0;
+            // 抱きしめるときは、口を閉じてにっこり
+            baseMouth = st.reactionType === 'hug' ? 0.0 : 1.0;
         }
         if (st.externalMouth !== null) baseMouth = st.externalMouth;
 
@@ -817,6 +922,7 @@ export class HanakoPuppet {
         // 読み上げの間（外から口を動かしている間）は、ずっとしゃべっているものとする
         const talking = st.expression === 'talk' || st.externalMouth !== null;
         st.talk = lerp(st.talk, talking ? 1 : 0, 1.0 - Math.exp(-3.0 * dt));
+        st.wavePhase += dt * lerp(4.2, 11.0, st.talk);
 
         // 首を振った速さで、髪・耳・アホ毛をばねで揺らす
         const inv = 1 / Math.max(dt, 0.001);
@@ -835,6 +941,7 @@ export class HanakoPuppet {
         sp.ahoge.step(-tiltPull * 0.38, dt, (-velX * 0.9 - velZ * 1.25) * dt * 22);
         sp.leftArm.step(tiltPull * 0.18, dt, -velX * 0.25 * dt * 10);
         sp.fxBounce.step(0, dt, 0);
+        sp.plushSquish.step(0, dt, 0);
         sp.hop.step(0, dt, 0);
 
         // ---- 描画 ----

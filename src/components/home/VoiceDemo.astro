@@ -251,13 +251,14 @@ const people = Object.fromEntries(members.map((m) => [m.id, m]));
     import { isMotionOff, onMotionChange } from '../../scripts/motion';
     import { HanakoPuppet } from '../../scripts/hanako-puppet';
     import { mouthShapes } from '../../scripts/lip-sync';
-    import rig from '../../assets/puppet/hanako/rig.json';
+    import { addPuppetJoy } from '../../scripts/puppet-joy';
+    import rig from '../../assets/puppet/cheer/rig.json';
 
     // パーツの画像。ファイル名（拡張子なし）からURLを引く。
     // no-inline: 小さい画像が base64 でこのスクリプトに埋め込まれると、通話画面に近づく前から読み込まれてしまう
     const textures = Object.fromEntries(
         Object.entries(
-            import.meta.glob<string>('../../assets/puppet/hanako/*.webp', { eager: true, query: '?url&no-inline', import: 'default' }),
+            import.meta.glob<string>('../../assets/puppet/cheer/*.webp', { eager: true, query: '?url&no-inline', import: 'default' }),
         ).map(([path, url]) => [path.split('/').pop()!.replace('.webp', ''), url]),
     );
 
@@ -296,7 +297,7 @@ const people = Object.fromEntries(members.map((m) => [m.id, m]));
     const createAvatar = () => {
         if (avatar || !canPuppet) return;
         try {
-            avatar = new HanakoPuppet(avatarStage, { rig, textures, expression: 'closed', fitScale: 1.72, beforeFrame: updateMouth });
+            avatar = new HanakoPuppet(avatarStage, { model: 'cheer', rig, textures, expression: 'closed', fitScale: 1.72, beforeFrame: updateMouth });
         } catch {
             voice.classList.remove('has-puppet');
             return;
@@ -316,32 +317,12 @@ const people = Object.fromEntries(members.map((m) => [m.id, m]));
         voice.classList.toggle('is-live', live);
     };
 
-    // はなこをクリックすると喜ぶ。描かれている所だけで反応し、透明な所や、下の消えかけている所は無視する
-    const avatarBody = voice.querySelector<HTMLElement>('.dc-voice-body')!;
-    const isOnHanako = (e: MouseEvent) => {
-        if (!avatar || !voice.classList.contains('is-live')) return false;
-        const r = avatarBody.getBoundingClientRect();
-        if (e.clientY > r.top + r.height * 0.85) return false;
-        return avatar.hitTest(e.clientX, e.clientY);
-    };
-    const popHeart = (e: MouseEvent) => {
-        const r = avatarBody.getBoundingClientRect();
-        const heart = document.createElement('span');
-        heart.className = 'dc-voice-heart';
-        heart.style.left = `${((e.clientX - r.left) / r.width) * 100}%`;
-        heart.style.top = `${((e.clientY - r.top) / r.height) * 100}%`;
-        heart.style.setProperty('--tilt', `${Math.round(Math.random() * 30 - 15)}deg`);
-        heart.innerHTML =
-            '<svg viewBox="0 0 24 24"><path d="M12 21s-7.5-4.6-9.6-9.3C.9 8.2 3 4.5 6.6 4.5c2.2 0 3.6 1.2 5.4 3.2 1.8-2 3.2-3.2 5.4-3.2 3.6 0 5.7 3.7 4.2 7.2C19.5 16.4 12 21 12 21z" fill="currentColor"></path></svg>';
-        heart.addEventListener('animationend', () => heart.remove());
-        avatarBody.append(heart);
-    };
-    avatarBody.addEventListener('pointermove', (e) => avatarBody.classList.toggle('is-hover', isOnHanako(e)));
-    avatarBody.addEventListener('pointerleave', () => avatarBody.classList.remove('is-hover'));
-    avatarBody.addEventListener('click', (e) => {
-        if (!isOnHanako(e)) return;
-        avatar!.triggerReaction('happy');
-        popHeart(e);
+    // はなこをクリックすると喜ぶ。下の消えかけている所は無視する
+    addPuppetJoy(voice.querySelector<HTMLElement>('.dc-voice-body')!, {
+        puppet: () => avatar,
+        enabled: () => voice.classList.contains('is-live'),
+        reaction: 'happy',
+        bottom: 0.85,
     });
 
     // 読み上げの長さ（ms）に合わせて、文字を均等に割り振る
@@ -1503,47 +1484,6 @@ const people = Object.fromEntries(members.map((m) => [m.id, m]));
         pointer-events: auto;
         user-select: none;
         -webkit-tap-highlight-color: transparent;
-    }
-
-    .dc-voice-body.is-hover {
-        cursor: pointer;
-    }
-
-    /* クリックした所から浮かぶハート。スクリプトで足し、アニメーションが終わったら消す */
-    .dc-voice-body :global(.dc-voice-heart) {
-        position: absolute;
-        z-index: 1;
-        width: 22px;
-        height: 22px;
-        margin: -11px 0 0 -11px;
-        color: var(--pink);
-        pointer-events: none;
-        animation: dc-heart 0.9s ease-out forwards;
-    }
-
-    .dc-voice-body :global(.dc-voice-heart svg) {
-        display: block;
-        width: 100%;
-        height: 100%;
-        filter: drop-shadow(0 2px 3px rgb(var(--shadow-rgb) / 0.3));
-    }
-
-    @keyframes dc-heart {
-        0% {
-            opacity: 0;
-            scale: 0.4;
-            rotate: var(--tilt);
-        }
-        20% {
-            opacity: 1;
-            scale: 1.15;
-        }
-        100% {
-            opacity: 0;
-            scale: 1;
-            rotate: var(--tilt);
-            translate: 0 -46px;
-        }
     }
 
     /* 体ごと跳ねるのは控えの絵のときだけ。パペットのはなこは口と手で話す */

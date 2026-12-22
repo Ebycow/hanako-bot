@@ -38,8 +38,10 @@ const phrases = ['マイクがなくても会話に入れます。', '聞き専�
         <div class="hero-art">
             <div class="hero-ring" aria-hidden="true"></div>
             <div class="hero-card">
-                <div class="hero-card-inner">
+                {/* 最初は絵を出しておき、パペットを読み込めたら差し替える（同じ絵をパーツ分けしたもの。src/scripts/hanako-puppet.ts） */}
+                <div class="hero-card-inner" id="hero-card-inner">
                     <Img src="hanako-hero.webp" alt="Discordのマスコットを抱きしめてヘッドセットで話すはなこ。桃色の髪と猫耳、白い制服が特徴のキャラクター" width={420} loading="eager" fetchpriority="high" />
+                    <div class="hero-puppet" id="hero-puppet" aria-hidden="true"></div>
                 </div>
             </div>
             <div class="float-chip chip-a" aria-hidden="true">
@@ -69,6 +71,99 @@ const phrases = ['マイクがなくても会話に入れます。', '聞き専�
 
 <script>
     import { isMotionOff, onMotionChange } from '../../scripts/motion';
+    import { HanakoPuppet } from '../../scripts/hanako-puppet';
+    import { mouthShapes } from '../../scripts/lip-sync';
+    import { addPuppetJoy } from '../../scripts/puppet-joy';
+    import rig from '../../assets/puppet/hug/rig.json';
+
+    // ===== ヒーローのはなこ（パペットアニメーション） =====
+    // 見えている絵の読み込みを邪魔しないよう、ページを読み終えてから作る。動きを止めているときは作らず、絵のままにする
+    const cardInner = document.getElementById('hero-card-inner')!;
+    const heroImg = cardInner.querySelector('img')!;
+    const puppetStage = document.getElementById('hero-puppet')!;
+    // 揺れても切れないよう、キャンバスは絵より広く取る。絵がキャンバスの 86% を占める（fitScale 1.72）
+    const FIT = 0.86;
+
+    // キャンバスを、絵とぴったり重なる位置に置く。絵の大きさは CSS で決まるので、実際の大きさから合わせる
+    const placeStage = () => {
+        const w = heroImg.offsetWidth;
+        const h = heroImg.offsetHeight;
+        const cw = w / FIT;
+        const ch = h / FIT;
+        puppetStage.style.left = `${heroImg.offsetLeft - (cw - w) / 2}px`;
+        puppetStage.style.top = `${heroImg.offsetTop - (ch - h) / 2}px`;
+        puppetStage.style.width = `${cw}px`;
+        puppetStage.style.height = `${ch}px`;
+    };
+    placeStage();
+    new ResizeObserver(placeStage).observe(heroImg);
+    let puppet: HanakoPuppet | null = null;
+    let puppetVisible = true;
+    let running = false;
+
+    // タイピング演出で打った文字を、はなこが読み上げているように口を動かす
+    const CHAR_MS = 110;
+    let lip: { open: number; start: number } | null = null;
+    const updateMouth = () => {
+        if (!lip || !puppet) return;
+        const p = (performance.now() - lip.start) / CHAR_MS;
+        if (p >= 1) {
+            lip = null;
+            puppet.setMouthOpen(null);
+            return;
+        }
+        puppet.setMouthOpen(p < 0.65 ? lip.open : lip.open * 0.3);
+    };
+    /** typed: ここまで打ち込んだ文（最後の文字の口の形を、ひとつ前の文字も見て決める） */
+    const sayLastChar = (typed: string) => {
+        if (running) lip = { open: mouthShapes(typed).at(-1) ?? 0, start: performance.now() };
+    };
+
+    const syncPuppet = () => {
+        running = !!puppet && puppetVisible && !isMotionOff();
+        puppet?.setRunning(running);
+    };
+
+    const createPuppet = () => {
+        if (puppet || isMotionOff() || !('WebGL2RenderingContext' in window)) return;
+        const textures = Object.fromEntries(
+            Object.entries(
+                import.meta.glob<string>('../../assets/puppet/hug/*.webp', { eager: true, query: '?url&no-inline', import: 'default' }),
+            ).map(([path, url]) => [path.split('/').pop()!.replace('.webp', ''), url]),
+        );
+        try {
+            puppet = new HanakoPuppet(puppetStage, { model: 'hug', rig, textures, expression: 'closed', fitScale: FIT * 2, beforeFrame: updateMouth });
+        } catch {
+            return;
+        }
+        puppet.ready.then(
+            () => {
+                cardInner.classList.add('has-puppet');
+                syncPuppet();
+            },
+            () => {
+                puppet?.destroy();
+                puppet = null;
+            },
+        );
+    };
+
+    const whenIdle = (fn: () => void) => ('requestIdleCallback' in window ? requestIdleCallback(fn, { timeout: 2000 }) : setTimeout(fn, 200));
+    if (document.readyState === 'complete') whenIdle(createPuppet);
+    else window.addEventListener('load', () => whenIdle(createPuppet), { once: true });
+
+    // 画面から外れたら止める
+    new IntersectionObserver(([entry]) => {
+        puppetVisible = entry.isIntersecting;
+        syncPuppet();
+    }).observe(cardInner);
+    onMotionChange((off) => {
+        if (!off) createPuppet();
+        syncPuppet();
+    });
+
+    // クリックすると、クッションをぎゅっと抱きしめて喜ぶ
+    addPuppetJoy(cardInner, { puppet: () => puppet, enabled: () => running, reaction: 'hug' });
 
     // 数字のカウントアップ（動きを止めているときは、最初から最終の数字を見せる）
     if ('IntersectionObserver' in window && !isMotionOff()) {
@@ -103,6 +198,7 @@ const phrases = ['マイクがなくても会話に入れます。', '聞き専�
             const word = words[i];
             pos += deleting ? -1 : 1;
             el.textContent = word.slice(0, pos);
+            if (!deleting) sayLastChar(word.slice(0, pos));
             let delay = deleting ? 45 : 110;
             if (!deleting && pos === word.length) {
                 deleting = true;
@@ -287,6 +383,25 @@ const phrases = ['マイクがなくても会話に入れます。', '聞き専�
         object-fit: contain;
         display: block;
         filter: drop-shadow(0 14px 24px rgb(var(--shadow-rgb) / 0.22));
+        transition: opacity 0.5s;
+    }
+
+    /* パペットのはなこ。位置と大きさは、絵にぴったり重なるようスクリプトで決める */
+    .hero-puppet {
+        position: absolute;
+        filter: drop-shadow(0 14px 24px rgb(var(--shadow-rgb) / 0.22));
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.5s;
+    }
+
+    /* 読み込めたら、絵からパペットへ切り替える */
+    .hero-card-inner.has-puppet img {
+        opacity: 0;
+    }
+
+    .hero-card-inner.has-puppet .hero-puppet {
+        opacity: 1;
     }
 
     .float-chip {
