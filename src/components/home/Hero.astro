@@ -5,7 +5,16 @@ import { allCommands } from '../../data/commands';
 import HeroPetals from './HeroPetals.astro';
 
 // ヒーローのタイピング演出で、順に打ち込む文
-const phrases = ['マイクがなくても会話に入れます。', '聞き専でもチャットがわかります。', '内輪の呼び名も辞書で読めます。', 'キーワードで効果音が鳴ります。', '長い読み上げは成敗で止められます。'];
+// act は、打ち終わったあとの「はなこ」の仕草（src/scripts/hanako-puppet.ts の Act）
+const lines = [
+    { text: 'マイクがなくても会話に入れます。', act: 'greet' },
+    { text: '聞き専でもチャットがわかります。', act: 'tilt' },
+    { text: '内輪の呼び名も辞書で読めます。', act: 'nuzzle' },
+    { text: 'キーワードで効果音が鳴ります。', act: 'bop' },
+    // 長い読み上げに、うとうとする。次の文を打ち始めると起きる
+    { text: '長い読み上げは成敗で止められます。', act: 'doze' },
+];
+const phrases = lines.map((line) => line.text);
 ---
 
 <section class="hero" aria-labelledby="hero-title">
@@ -18,7 +27,7 @@ const phrases = ['マイクがなくても会話に入れます。', '聞き専�
             <p class="lead">
                 Hanakoは、テキストチャットの発言を<strong>その場で</strong>ボイスチャンネルに読み上げるBotです。<br />
                 {/* 打っては消す文字は読み上げソフトに1文字ずつ読まれるので隠し、同じ内容をまとめて渡す */}
-                <span class="typing" id="typing" aria-hidden="true" data-phrases={JSON.stringify(phrases)}>{phrases[0]}</span>
+                <span class="typing" id="typing" aria-hidden="true" data-lines={JSON.stringify(lines)}>{phrases[0]}</span>
                 <span class="sr-only">{phrases.join('')}</span>
             </p>
             <div class="hero-actions">
@@ -71,7 +80,7 @@ const phrases = ['マイクがなくても会話に入れます。', '聞き専�
 
 <script>
     import { isMotionOff, onMotionChange } from '../../scripts/motion';
-    import { HanakoPuppet } from '../../scripts/hanako-puppet';
+    import { HanakoPuppet, type Act } from '../../scripts/hanako-puppet';
     import { mouthShapes } from '../../scripts/lip-sync';
     import { addPuppetJoy } from '../../scripts/puppet-joy';
     import rig from '../../assets/puppet/hug/rig.json';
@@ -140,6 +149,8 @@ const phrases = ['マイクがなくても会話に入れます。', '聞き専�
             () => {
                 cardInner.classList.add('has-puppet');
                 syncPuppet();
+                // 1枚絵からの切り替え（0.5 秒のフェード）が終わってから、あいさつする
+                setTimeout(() => puppet?.playAct('greet'), 600);
             },
             () => {
                 puppet?.destroy();
@@ -162,8 +173,8 @@ const phrases = ['マイクがなくても会話に入れます。', '聞き専�
         syncPuppet();
     });
 
-    // クリックすると、クッションをぎゅっと抱きしめて喜ぶ
-    addPuppetJoy(cardInner, { puppet: () => puppet, enabled: () => running, reaction: 'hug' });
+    // クリックすると、クッションをぎゅっと抱きしめて喜ぶ。頭をなでても喜ぶ
+    addPuppetJoy(cardInner, { puppet: () => puppet, enabled: () => running, reaction: 'hug', pettable: true, hearts: 4 });
 
     // 数字のカウントアップ（動きを止めているときは、最初から最終の数字を見せる）
     if ('IntersectionObserver' in window && !isMotionOff()) {
@@ -189,7 +200,8 @@ const phrases = ['マイクがなくても会話に入れます。', '聞き専�
     // ヒーローのタイピング演出。動きを止めたら、打ちかけの文を最後まで出して止まる
     {
         const el = document.getElementById('typing')!;
-        const words: string[] = JSON.parse(el.dataset.phrases!);
+        const lines: { text: string; act: Act }[] = JSON.parse(el.dataset.lines!);
+        const words = lines.map((line) => line.text);
         let i = 0;
         let pos = words[0].length;
         let deleting = true;
@@ -198,11 +210,15 @@ const phrases = ['マイクがなくても会話に入れます。', '聞き専�
             const word = words[i];
             pos += deleting ? -1 : 1;
             el.textContent = word.slice(0, pos);
-            if (!deleting) sayLastChar(word.slice(0, pos));
+            if (!deleting) {
+                puppet?.wake();
+                sayLastChar(word.slice(0, pos));
+            }
             let delay = deleting ? 45 : 110;
             if (!deleting && pos === word.length) {
                 deleting = true;
                 delay = 1800;
+                puppet?.playAct(lines[i].act);
             } else if (deleting && pos === 0) {
                 deleting = false;
                 i = (i + 1) % words.length;
