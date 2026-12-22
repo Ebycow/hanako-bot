@@ -58,6 +58,8 @@ PNG のままだとどちらも 2.3MB ほど。変換後は `hug` が 270KB、`c
 ## 動き方を変えるとき
 
 - 首振りの大きさ・視線の範囲・まばたき・髪や耳の揺れ・口パク・クリックしたときの反応は `src/scripts/hanako-puppet.ts` にある。モデルごとの違いは `MODELS` にまとめている。
+- 数秒の仕草（首かしげ・頬ずり・うとうと など）は `hanako-puppet.ts` の `updatePose` にある。ヒーローでは、タイピングで打ち終わった文ごとに仕草を決めている（`Hero.astro` の `lines`）。
+- 頬の赤みとクッションの目は、画像を足さずにシェーダーで描いている。位置は `MODELS` の `cheeks` と `plushEyes`。
 - キャンバスの位置は、ヒーローは `src/components/home/Hero.astro`（1 枚絵の位置と大きさに合わせて置く）、通話デモは `src/components/home/VoiceDemo.astro` の `.dc-voice-puppet` にある。
 - 読み上げ中の口の開き方は、読んでいる文から 1 文字ずつ決めている（`src/scripts/lip-sync.ts`）。
-- クリックしたときのハートと、はなこの上でカーソルを指にする処理は `src/scripts/puppet-joy.ts` と `src/styles/components/puppet.css` にある。
+- クリックや、頭をなでたときのハートと、はなこの上でカーソルを指にする処理は `src/scripts/puppet-joy.ts` と `src/styles/components/puppet.css` にある。

@@ -26,6 +26,34 @@ export type HanakoRig = {
 export type Expression = 'happy' | 'smile' | 'closed' | 'wink' | 'talk';
 /** wave: 手を振ってウインク / happy: 目を細めてにっこり / hug: 目を細めて、クッションをぎゅっと抱きしめる */
 export type Reaction = 'wave' | 'happy' | 'hug';
+/** 数秒で終わる仕草。
+    greet: ぴょんと跳ねてウインク / tilt: 耳を立てて首をかしげる / nuzzle: クッションに頬ずり /
+    bop: 音に乗って左右に揺れる / doze: うとうとして、はっと起きる（wake でも起きる） */
+export type Act = 'greet' | 'tilt' | 'nuzzle' | 'bop' | 'doze';
+
+const ACT_SECONDS: Record<Act, number> = { greet: 1.7, tilt: 2.3, nuzzle: 2.6, bop: 2.6, doze: 3.6 };
+
+/** 仕草やなでなでで、いつもの姿勢に足す分 */
+type Pose = {
+    /** 首の向き（度）。x: 右 / y: 上 / z: 時計回りの傾き */
+    x: number;
+    y: number;
+    z: number;
+    /** 頭ごとずらす量（絵の大きさを 1 とした値） */
+    headX: number;
+    headY: number;
+    /** まぶたの開き。1 より大きいと、見開く */
+    eyeL: number;
+    eyeR: number;
+    /** 耳を外へ寝かせる角度（ラジアン）。負なら内へ立てる */
+    ears: number;
+    blush: number;
+    /** クッションの顔の目を細める度合い */
+    plushSquint: number;
+    /** マウスを追う度合い */
+    follow: number;
+};
+const REST_POSE: Pose = { x: 0, y: 0, z: 0, headX: 0, headY: 0, eyeL: 1, eyeR: 1, ears: 0, blush: 0, plushSquint: 0, follow: 1 };
 
 type Group =
     | 'back_hair'
@@ -90,6 +118,10 @@ type ModelDef = {
     /** 笑顔の閉じ目を、顔の傾きに沿って下げる量（絵の高さを 1 とした値）。
         パーツ分けで描かれた閉じ目は、開いた目の上まぶたの高さにあって高く見えるので、開いた目の中ほどまで下げる */
     closedEyeDrop: number;
+    /** 赤らめる頬の中心 [左, 右] */
+    cheeks: number[];
+    /** クッションの顔の目の中心 [左, 右]。なければ、まばたきさせない */
+    plushEyes?: number[];
 };
 
 const MODELS: Record<PuppetModel, ModelDef> = {
@@ -103,6 +135,7 @@ const MODELS: Record<PuppetModel, ModelDef> = {
         gaze: { x: 0.006, up: 0.0028, down: 0.004 },
         mouthOpen: { x: 1.04, y: 1.05 },
         closedEyeDrop: 0.004,
+        cheeks: [0, 0, 0, 0],
     },
     hug: {
         layers: [
@@ -119,8 +152,13 @@ const MODELS: Record<PuppetModel, ModelDef> = {
         // この絵の口はもともと小さいので、大きめに開く
         mouthOpen: { x: 1.08, y: 1.25 },
         closedEyeDrop: 0.01,
+        cheeks: [0.402, 0.408, 0.57, 0.446],
+        plushEyes: [0.2834, 0.5728, 0.4073, 0.6034],
     },
 };
+
+/** うとうとの終わりの、はっと起きてから元に戻るまでの秒数 */
+const DOZE_WAKE = 0.9;
 
 class Spring {
     x = 0;
@@ -173,9 +211,40 @@ uniform vec4 u_crop;
 uniform vec4 u_maskCrop;
 uniform int u_useMask;
 uniform float u_alpha;
+uniform float u_aspect;
+uniform float u_blush;
+uniform vec4 u_cheeks;
+uniform float u_plushBlink;
+uniform vec4 u_plushEyes;
 out vec4 outColor;
+
+// 頬の赤み。中心から離れるほど薄い
+float cheek(vec2 c) {
+  vec2 d = (v_uv - c) * vec2(u_aspect, 1.0) / vec2(0.036, 0.022);
+  return exp(-dot(d, d));
+}
+
+// クッションの目を縦に潰す。目のまわりの範囲の中だけで縮めるので、範囲の外の絵は動かない
+vec2 squint(vec2 p, vec2 c) {
+  const vec2 AXIS = vec2(0.956, 0.292); // クッションの傾き
+  const vec2 R = vec2(0.05, 0.05);
+  vec2 d = (p - c) * vec2(u_aspect, 1.0);
+  vec2 l = vec2(dot(d, AXIS), dot(d, vec2(-AXIS.y, AXIS.x)));
+  vec2 r = abs(l) / R;
+  if (r.x >= 1.0 || r.y >= 1.0) return p;
+  float inside = u_plushBlink * (1.0 - smoothstep(0.66, 1.0, r.x));
+  // 目の両端を下げて、にっこりした弓形にする
+  l.y -= (r.x * r.x * 0.045 - 0.006) * inside * (1.0 - r.y);
+  r.y = min(abs(l.y) / R.y, 1.0);
+  float k = 1.0 + 3.6 * inside;
+  l.y = sign(l.y) * R.y * (1.0 - pow(1.0 - r.y, k));
+  return c + (AXIS * l.x + vec2(-AXIS.y, AXIS.x) * l.y) / vec2(u_aspect, 1.0);
+}
+
 void main() {
-  vec2 uv = (v_uv - u_crop.xy) / u_crop.zw;
+  vec2 pos = v_uv;
+  if (u_plushBlink > 0.001) pos = squint(squint(pos, u_plushEyes.xy), u_plushEyes.zw);
+  vec2 uv = (pos - u_crop.xy) / u_crop.zw;
   if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) discard;
   vec4 col = texture(u_tex, uv);
   if (u_useMask == 1) {
@@ -183,6 +252,7 @@ void main() {
     if (muv.x < 0.0 || muv.x > 1.0 || muv.y < 0.0 || muv.y > 1.0) discard;
     col.a *= smoothstep(0.06, 0.32, texture(u_maskTex, muv).a);
   }
+  if (u_blush > 0.001) col.rgb = mix(col.rgb, vec3(1.0, 0.42, 0.52), min(cheek(u_cheeks.xy) + cheek(u_cheeks.zw), 1.0) * u_blush * 0.4);
   col.a *= u_alpha;
   if (col.a < 0.002) discard;
   outColor = vec4(col.rgb * col.a, col.a);
@@ -307,7 +377,10 @@ export class HanakoPuppet {
     private gl: WebGL2RenderingContext;
     private program: WebGLProgram;
     private locs: Locs;
-    private u: Record<'scale' | 'offset' | 'tex' | 'maskTex' | 'crop' | 'maskCrop' | 'useMask' | 'alpha', WebGLUniformLocation | null>;
+    private u: Record<
+        'scale' | 'offset' | 'tex' | 'maskTex' | 'crop' | 'maskCrop' | 'useMask' | 'alpha' | 'aspect' | 'blush' | 'cheeks' | 'plushBlink' | 'plushEyes',
+        WebGLUniformLocation | null
+    >;
     private rig: HanakoRig;
     private model: ModelDef;
     private isHug: boolean;
@@ -363,6 +436,19 @@ export class HanakoPuppet {
         earTwitchDecayR: 0,
         reactionTimer: 0,
         reactionType: null as Reaction | null,
+        act: null as Act | null,
+        actTime: 0,
+        /** なでた量。たまると目を細めて喜び、手を止めると少しずつ減る */
+        petEnergy: 0,
+        petting: false,
+        pet: 0,
+        headX: 0,
+        headY: 0,
+        earFoldL: 0,
+        earFoldR: 0,
+        blush: 0,
+        plushSquint: 0,
+        plushBlinkTimer: 3.4,
     };
 
     private springs = {
@@ -414,6 +500,11 @@ export class HanakoPuppet {
             maskCrop: uni('u_maskCrop'),
             useMask: uni('u_useMask'),
             alpha: uni('u_alpha'),
+            aspect: uni('u_aspect'),
+            blush: uni('u_blush'),
+            cheeks: uni('u_cheeks'),
+            plushBlink: uni('u_plushBlink'),
+            plushEyes: uni('u_plushEyes'),
         };
 
         this.aspect = this.rig.width / this.rig.height;
@@ -520,6 +611,48 @@ export class HanakoPuppet {
         if (joy) this.springs.hop.v = Math.min(Math.max(this.springs.hop.v, 0) + 1.4, 2.0);
     }
 
+    /** 仕草をする。喜んでいる途中や、なでられている間は何もしない */
+    playAct(act: Act) {
+        const st = this.st;
+        if (!this.running || st.reactionTimer > 0 || st.petting) return;
+        st.act = act;
+        st.actTime = 0;
+        if (act === 'greet') {
+            this.springs.hop.v += 1.3;
+            this.springs.fxBounce.v += 5;
+            this.triggerEarTwitch(true, true, 1);
+        } else if (act === 'tilt') {
+            this.triggerEarTwitch(true, true, 0.7);
+        }
+    }
+
+    /** うとうとしていたら、はっと起きる */
+    wake() {
+        const st = this.st;
+        if (st.act !== 'doze' || st.actTime >= ACT_SECONDS.doze - DOZE_WAKE) return;
+        st.actTime = ACT_SECONDS.doze - DOZE_WAKE;
+        this.startle();
+    }
+
+    private startle() {
+        this.springs.hop.v += 0.9;
+        this.springs.fxBounce.v += 4;
+        this.triggerEarTwitch(true, true, 1.2);
+    }
+
+    /** 頭をなでる。distance は手を動かした距離（絵の横幅を 1 とした値）。喜んでいれば true */
+    stroke(distance: number) {
+        this.st.petEnergy = Math.min(this.st.petEnergy + distance, 1.1);
+        return this.st.petting;
+    }
+
+    /** 画面上の点が、頭（目より上）の高さにあるか */
+    isHeadHeight(clientY: number) {
+        const rect = this.canvas.getBoundingClientRect();
+        const v = ((clientY - rect.top) / rect.height - 0.5) / (this.fitScale / 2) + 0.5;
+        return v < 0.36;
+    }
+
     /** 画面上の点（clientX / clientY）に、はなこが描かれているか */
     hitTest(clientX: number, clientY: number) {
         if (!this.loaded) return false;
@@ -553,6 +686,108 @@ export class HanakoPuppet {
         this.gl.viewport(0, 0, w, h);
         // 大きさを変えるとキャンバスが消えるので、止めているときも描き直す
         if (!this.running) this.draw(0);
+    }
+
+    /** 仕草となでなでを進めて、いつもの姿勢に足す分を決める */
+    private updatePose(dt: number): Pose {
+        const st = this.st;
+        const sp = this.springs;
+        const pose = { ...REST_POSE };
+
+        // なでなで。通りすぎただけでは反応しないよう、行き来して量がたまってから
+        st.petEnergy = Math.max(0, st.petEnergy - dt * (st.petting ? 0.45 : 0.3));
+        st.petting = st.petEnergy > (st.petting ? 0.25 : 0.8);
+        st.pet = lerp(st.pet, st.petting ? 1 : 0, 1.0 - Math.exp(-6.0 * dt));
+        if (st.petting || st.reactionTimer > 0) st.act = null;
+
+        if (st.act) {
+            const before = st.actTime;
+            const now = (st.actTime += dt);
+            const end = ACT_SECONDS[st.act];
+            // 入りと終わりをなめらかにする
+            const e = smoothstep(0, 0.35, now) * (1.0 - smoothstep(end - 0.45, end, now));
+            const passed = (at: number) => before < at && now >= at;
+            if (st.act === 'greet') {
+                pose.z = 12 * e;
+                pose.x = -5 * e;
+                pose.eyeR = now > 0.3 && now < 1.25 ? 0 : 1;
+                pose.blush = 0.6 * e;
+                pose.follow = 1 - 0.6 * e;
+            } else if (st.act === 'tilt') {
+                pose.z = -17 * e;
+                pose.headX = -0.006 * e;
+                pose.y = 5 * e;
+                pose.eyeL = pose.eyeR = 1 + 0.1 * e;
+                pose.ears = -0.07 * e;
+                pose.follow = 1 - 0.7 * e;
+            } else if (st.act === 'nuzzle') {
+                const rub = Math.sin(now * 9.5);
+                pose.z = (-9 + rub * 5) * e;
+                pose.headX = (-0.006 + rub * 0.007) * e;
+                pose.headY = (0.012 + Math.abs(rub) * 0.003) * e;
+                pose.eyeL = pose.eyeR = e > 0.3 ? 0 : 1;
+                pose.ears = 0.12 * e;
+                pose.blush = e;
+                pose.plushSquint = e;
+                pose.follow = 1 - 0.85 * e;
+                sp.plushSquish.v += Math.max(0, rub) * e * dt * 26;
+            } else if (st.act === 'bop') {
+                // 1拍 0.5 秒で、左右に揺れながら小さくうなずく
+                const beat = now * Math.PI * 2;
+                pose.z = Math.sin(beat) * 13 * e;
+                pose.headX = Math.sin(beat) * 0.005 * e;
+                pose.headY = Math.abs(Math.cos(beat)) * 0.007 * e;
+                pose.eyeL = pose.eyeR = e > 0.3 ? 0 : 1;
+                pose.blush = 0.5 * e;
+                pose.follow = 1 - 0.8 * e;
+                for (const at of [0.25, 0.75, 1.25, 1.75]) {
+                    if (!passed(at)) continue;
+                    sp.hop.v += 0.4;
+                    sp.fxBounce.v += 4;
+                    sp.ahoge.v += 2;
+                }
+            } else {
+                const wakeAt = end - DOZE_WAKE;
+                if (now < wakeAt) {
+                    // まぶたが重くなり、こくり、こくりと頭が下がっていく
+                    const sleepy = smoothstep(0, 1.0, now);
+                    const nod = 0.5 - 0.5 * Math.cos(Math.max(0, now - 0.5) * 4.2);
+                    pose.z = -7 * sleepy - 5 * nod * sleepy;
+                    pose.y = -14 * sleepy;
+                    pose.headY = (0.008 + nod * 0.013) * sleepy;
+                    pose.eyeL = pose.eyeR = lerp(1, 0.5, sleepy) * (now > 0.9 ? 0 : 1);
+                    pose.ears = 0.14 * sleepy;
+                    pose.follow = 1 - sleepy;
+                } else {
+                    if (passed(wakeAt)) this.startle();
+                    const wide = 1.0 - smoothstep(wakeAt + 0.45, end, now);
+                    pose.eyeL = pose.eyeR = 1 + 0.16 * wide;
+                    pose.y = 9 * wide;
+                    pose.headY = -0.006 * wide;
+                    pose.ears = -0.1 * wide;
+                    pose.blush = 0.6 * wide;
+                    pose.follow = 1 - wide;
+                }
+            }
+            if (now >= end) st.act = null;
+        }
+
+        if (st.pet > 0.001) {
+            // 手のほうへ頭を寄せて、耳を寝かせる
+            pose.z += st.mouseX * 9 * st.pet;
+            pose.headX += st.mouseX * 0.006 * st.pet;
+            pose.headY += 0.007 * st.pet;
+            if (st.petting) pose.eyeL = pose.eyeR = 0;
+            pose.ears = lerp(pose.ears, 0.2, st.pet);
+            pose.blush = Math.max(pose.blush, st.pet);
+            pose.follow *= 1 - 0.8 * st.pet;
+        }
+        if (st.reactionTimer > 0 && st.reactionType === 'hug') {
+            pose.headY += 0.008;
+            pose.blush = 1;
+            pose.plushSquint = 1;
+        }
+        return pose;
     }
 
     // ---- メッシュの変形 ----
@@ -628,8 +863,8 @@ export class HanakoPuppet {
             y = P.head[1] + dyH * (1.0 - Math.abs(ay) * foreshorten * 0.7);
             x += dxH * (ay * (y - P.head[1]) * 0.14);
             y += dyH * (ax * (x - P.head[0]) * 0.08);
-            x += ax * depth * 0.0135 + ax * 0.0055 + neckDeltaX;
-            y += -ay * depth * 0.0105 - ay * 0.0045 + neckDeltaY;
+            x += ax * depth * 0.0135 + ax * 0.0055 + neckDeltaX + st.headX;
+            y += -ay * depth * 0.0105 - ay * 0.0045 + neckDeltaY + st.headY;
             return rotateAspect(x, y, neckPivX, neckPivY, headBaseRoll);
         };
 
@@ -682,10 +917,7 @@ export class HanakoPuppet {
             } else if (g === 'ear_left' || g === 'ear_right') {
                 const isL = g === 'ear_left';
                 const piv = isL ? P.earLeft : P.earRight;
-                let moodRot = 0;
-                // にっこりしたときや、抱きしめて喜ぶときは、耳を少し外へ開く
-                if (st.expression === 'smile' || (st.reactionType === 'hug' && st.reactionTimer > 0)) moodRot = isL ? -0.1 : 0.1;
-                if (st.expression === 'wink') moodRot = isL ? 0.05 : -0.12;
+                const moodRot = isL ? -st.earFoldL : st.earFoldR;
                 const [ex0, ey0] = rotateAspect(u, v, piv[0], piv[1], (isL ? earLRot : earRRot) + moodRot);
                 [x, y] = applyHeadBase(ex0, ey0, layer.depth, 0.035);
             } else if (g === 'ahoge') {
@@ -702,7 +934,7 @@ export class HanakoPuppet {
                 // 奥側の目は、横を向くと少し細く見える
                 const farCompress = isL ? Math.max(0, -ax) : Math.max(0, ax);
                 lx *= 1.0 - farCompress * 0.08;
-                ly = 0.011 + (ly - 0.011) * lerp(0.15, 1.0, clamp(open, 0, 1));
+                ly = 0.011 + (ly - 0.011) * lerp(0.15, 1.0, clamp(open, 0, 1.2));
                 if (g === 'iris_L' || g === 'iris_R') {
                     // 瞳は、貼る画像の側をずらして視線を動かす（マスクの白目は動かさない）
                     const [lu, lv] = toTiltedLocal(u, v, ec[0], ec[1]);
@@ -833,11 +1065,12 @@ export class HanakoPuppet {
         st.breath = Math.sin(t * 1.9) * 0.5 + 0.5;
 
         // マウスを動かしていなければ、ゆっくり見回す
-        const mx = st.mouseMoved ? st.mouseX : Math.sin(t * 0.65) * 0.35;
-        const my = st.mouseMoved ? st.mouseY : Math.sin(t * 0.48) * 0.22;
-        st.targetAngleX = clamp(mx * 20, -28, 28);
-        st.targetAngleY = clamp(-my * 16, -24, 24);
-        st.targetAngleZ = clamp(mx * -7.5 + Math.sin(t * 0.95) * 2.2, -22, 22);
+        const pose = this.updatePose(dt);
+        const mx = (st.mouseMoved ? st.mouseX : Math.sin(t * 0.65) * 0.35) * pose.follow;
+        const my = (st.mouseMoved ? st.mouseY : Math.sin(t * 0.48) * 0.22) * pose.follow;
+        st.targetAngleX = clamp(mx * 20 + pose.x, -28, 28);
+        st.targetAngleY = clamp(-my * 16 + pose.y, -24, 24);
+        st.targetAngleZ = clamp(mx * -7.5 + Math.sin(t * 0.95) * 2.2 + pose.z, -22, 22);
         st.targetEyeX = clamp(mx * 0.88, -1, 1);
         st.targetEyeY = clamp(-my * 0.78, -1, 1);
 
@@ -856,6 +1089,9 @@ export class HanakoPuppet {
         } else if (st.expression === 'talk') {
             baseMouth = clamp(Math.sin(t * 9.8) * 0.55 + Math.sin(t * 14.5) * 0.3 + Math.sin(t * 5.4) * 0.25, 0, 1);
         }
+
+        baseEyeL *= pose.eyeL;
+        baseEyeR *= pose.eyeR;
 
         if (st.reactionTimer > 0) {
             st.reactionTimer = Math.max(0, st.reactionTimer - dt);
@@ -919,6 +1155,27 @@ export class HanakoPuppet {
         st.eyeL = lerp(st.eyeL, baseEyeL * blinkMult, lidK);
         st.eyeR = lerp(st.eyeR, baseEyeR * blinkMult, lidK);
         st.mouth = lerp(st.mouth, baseMouth, mouthK);
+
+        // にっこりしたときや、抱きしめて喜ぶときは、耳を少し外へ開く
+        let earL = pose.ears;
+        let earR = pose.ears;
+        if (st.expression === 'smile' || (st.reactionType === 'hug' && st.reactionTimer > 0)) earL = earR = 0.1;
+        if (st.expression === 'wink') {
+            earL = -0.05;
+            earR = -0.12;
+        }
+        const poseK = 1.0 - Math.exp(-14.0 * dt);
+        st.earFoldL = lerp(st.earFoldL, earL, poseK);
+        st.earFoldR = lerp(st.earFoldR, earR, poseK);
+        st.headX = lerp(st.headX, pose.headX, poseK);
+        st.headY = lerp(st.headY, pose.headY, poseK);
+        st.blush = lerp(st.blush, pose.blush, 1.0 - Math.exp(-5.0 * dt));
+
+        // クッションの顔も、はなことは別のタイミングでまばたきする
+        st.plushBlinkTimer -= dt;
+        if (st.plushBlinkTimer <= 0) st.plushBlinkTimer = 3.2 + Math.random() * 3.5;
+        const plushTarget = st.plushBlinkTimer < 0.13 ? 1 : pose.plushSquint * 0.75;
+        st.plushSquint = lerp(st.plushSquint, plushTarget, 1.0 - Math.exp(-22.0 * dt));
         // 読み上げの間（外から口を動かしている間）は、ずっとしゃべっているものとする
         const talking = st.expression === 'talk' || st.externalMouth !== null;
         st.talk = lerp(st.talk, talking ? 1 : 0, 1.0 - Math.exp(-3.0 * dt));
@@ -961,8 +1218,13 @@ export class HanakoPuppet {
             scaleY *= fit / scaleX;
             scaleX = fit;
         }
-        gl.uniform2f(this.u.scale, scaleX, scaleY);
-        gl.uniform2f(this.u.offset, 0, sp.hop.x);
+        // 跳ねる勢いで縦に伸び、着地で潰れる。下端は動かさない
+        const stretch = this.isHug ? 1.0 + clamp(sp.hop.v * 0.028, -0.035, 0.035) : 1.0;
+        gl.uniform2f(this.u.scale, scaleX * (2.0 - stretch), scaleY * stretch);
+        gl.uniform2f(this.u.offset, 0, sp.hop.x + 0.45 * scaleY * (stretch - 1.0));
+        gl.uniform1f(this.u.aspect, this.aspect);
+        gl.uniform4fv(this.u.cheeks, this.model.cheeks);
+        gl.uniform4fv(this.u.plushEyes, this.model.plushEyes ?? [0, 0, 0, 0]);
         gl.uniform1i(this.u.tex, 0);
         gl.uniform1i(this.u.maskTex, 1);
 
@@ -986,6 +1248,8 @@ export class HanakoPuppet {
                 gl.uniform1i(this.u.useMask, 0);
             }
             gl.uniform1f(this.u.alpha, alpha);
+            gl.uniform1f(this.u.blush, layer.group === 'face' ? st.blush : 0);
+            gl.uniform1f(this.u.plushBlink, layer.group === 'body' && this.model.plushEyes ? st.plushSquint : 0);
             gl.drawElements(gl.TRIANGLES, layer.mesh.indexCount, gl.UNSIGNED_SHORT, 0);
         }
         gl.bindVertexArray(null);

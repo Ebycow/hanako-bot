@@ -14,7 +14,7 @@
     margin: -11px 0 0 -11px;
     color: var(--pink);
     pointer-events: none;
-    animation: puppet-heart 0.9s ease-out forwards;
+    animation: puppet-heart 0.9s ease-out both;
 }
 
 .puppet-heart svg {
@@ -27,17 +27,17 @@
 @keyframes puppet-heart {
     0% {
         opacity: 0;
-        scale: 0.4;
+        scale: calc(var(--size, 1) * 0.4);
         rotate: var(--tilt);
     }
     20% {
         opacity: 1;
-        scale: 1.15;
+        scale: calc(var(--size, 1) * 1.15);
     }
     100% {
         opacity: 0;
-        scale: 1;
+        scale: var(--size, 1);
         rotate: var(--tilt);
-        translate: 0 -46px;
+        translate: var(--drift, 0) -46px;
     }
 }
