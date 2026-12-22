@@ -215,7 +215,8 @@ const people = Object.fromEntries(members.map((m) => [m.id, m]));
             </div>
         </div>
 
-        {/* ウインドウの外で、読み上げているはなこを PNGtuber 風に見せる */}
+        {/* ウインドウの外で、読み上げているはなこをパペットアニメーションで動かす（src/scripts/hanako-puppet.ts）。
+            WebGL2 が使えないときは、聞いている絵と話している絵を PNGtuber 風に切り替える */}
         <div class="dc-voice" id="dc-voice" aria-hidden="true">
             <div class="dc-voice-bubble">
                 <span class="dc-voice-eq"><i></i><i></i><i></i><i></i></span>
@@ -225,6 +226,7 @@ const people = Object.fromEntries(members.map((m) => [m.id, m]));
                 <span class="dc-voice-wave"></span>
                 <span class="dc-voice-wave"></span>
                 <span class="dc-voice-wave"></span>
+                <div class="dc-voice-puppet" id="dc-voice-puppet"></div>
                 <Img class="dc-voice-idle" src="hanako-listening.webp" alt="" width={200} />
                 <Img class="dc-voice-talk" src="hanako-speaking.webp" alt="" width={200} />
             </div>
@@ -247,6 +249,18 @@ const people = Object.fromEntries(members.map((m) => [m.id, m]));
 <script>
     import { voiceScenes } from '../../data/voiceScenes';
     import { isMotionOff, onMotionChange } from '../../scripts/motion';
+    import { HanakoPuppet } from '../../scripts/hanako-puppet';
+    import { mouthShapes } from '../../scripts/lip-sync';
+    import { addPuppetJoy } from '../../scripts/puppet-joy';
+    import rig from '../../assets/puppet/cheer/rig.json';
+
+    // パーツの画像。ファイル名（拡張子なし）からURLを引く。
+    // no-inline: 小さい画像が base64 でこのスクリプトに埋め込まれると、通話画面に近づく前から読み込まれてしまう
+    const textures = Object.fromEntries(
+        Object.entries(
+            import.meta.glob<string>('../../assets/puppet/cheer/*.webp', { eager: true, query: '?url&no-inline', import: 'default' }),
+        ).map(([path, url]) => [path.split('/').pop()!.replace('.webp', ''), url]),
+    );
 
     const list = document.getElementById('dc-messages')!;
     const template = document.getElementById('dc-msg-template') as HTMLTemplateElement;
@@ -257,6 +271,69 @@ const people = Object.fromEntries(members.map((m) => [m.id, m]));
     const voiceIcon = document.getElementById('dc-voice-icon') as HTMLTemplateElement;
     const voice = document.getElementById('dc-voice')!;
     const voiceText = document.getElementById('dc-voice-text')!;
+    const avatarStage = document.getElementById('dc-voice-puppet')!;
+
+    // ===== ウインドウの外のはなこ（パペットアニメーション） =====
+    // 作るのは通話画面が近づいてから（画像を読み込むので）。WebGL2 が使えなければ、控えの2枚の絵を出したままにする
+    let avatar: HanakoPuppet | null = null;
+    let avatarNear = false;
+    const canPuppet = 'WebGL2RenderingContext' in window;
+    // 控えの絵を読み込まないよう、先に隠しておく。作れなかったら戻す
+    voice.classList.toggle('has-puppet', canPuppet);
+
+    // 読み上げ中の口パク。1文字ずつ開いて、文字の終わりで少し閉じる
+    const LIP_LEAD = 150;
+    const LIP_TAIL = 350;
+    let speech: { shapes: number[]; charMs: number; t: number } | null = null;
+    const updateMouth = (dt: number) => {
+        if (!speech || !avatar) return;
+        speech.t += dt * 1000;
+        const pos = (speech.t - LIP_LEAD) / speech.charMs;
+        const i = Math.floor(pos);
+        const open = pos < 0 ? 0 : (speech.shapes[i] ?? 0);
+        avatar.setMouthOpen(pos - i < 0.65 ? open : open * 0.3);
+    };
+
+    const createAvatar = () => {
+        if (avatar || !canPuppet) return;
+        try {
+            avatar = new HanakoPuppet(avatarStage, { model: 'cheer', rig, textures, expression: 'closed', fitScale: 1.72, beforeFrame: updateMouth });
+        } catch {
+            voice.classList.remove('has-puppet');
+            return;
+        }
+        avatar.ready.catch(() => {
+            avatar?.destroy();
+            avatar = null;
+            voice.classList.remove('has-puppet');
+        });
+    };
+
+    // 動かすのは、通話に参加していて、画面の近くにあり、一時停止していないときだけ
+    // 動いている間は is-live を付け、クリックを受け付ける
+    const syncAvatar = () => {
+        const live = !!avatar && avatarNear && !paused && voice.classList.contains('is-on');
+        avatar?.setRunning(live);
+        voice.classList.toggle('is-live', live);
+    };
+
+    // はなこをクリックすると喜ぶ。下の消えかけている所は無視する
+    addPuppetJoy(voice.querySelector<HTMLElement>('.dc-voice-body')!, {
+        puppet: () => avatar,
+        enabled: () => voice.classList.contains('is-live'),
+        reaction: 'happy',
+        bottom: 0.85,
+    });
+
+    // 読み上げの長さ（ms）に合わせて、文字を均等に割り振る
+    const speak = (text: string, ms: number) => {
+        const shapes = mouthShapes(text);
+        speech = { shapes, charMs: (ms - LIP_LEAD - LIP_TAIL) / Math.max(shapes.length, 1), t: 0 };
+    };
+    const stopSpeaking = () => {
+        speech = null;
+        avatar?.setMouthOpen(null);
+    };
 
     const users: Record<string, { name: string; initial: string }> = {
         ebi: { name: 'えび', initial: 'え' },
@@ -353,6 +430,9 @@ const people = Object.fromEntries(members.map((m) => [m.id, m]));
             hanako.classList.toggle('is-away', step.command === 'bye');
             if (step.command === 'plz') hanako.classList.add('is-joined');
             voice.classList.toggle('is-on', step.command === 'plz');
+            syncAvatar();
+            // 参加したら、手を振ってあいさつする
+            if (step.command === 'plz' && !fast) avatar?.triggerReaction('wave');
             return;
         }
         if (step.user === 'ebi') {
@@ -371,7 +451,14 @@ const people = Object.fromEntries(members.map((m) => [m.id, m]));
         hanako.classList.add('is-speaking');
         voiceText.textContent = step.text;
         voice.classList.add('is-speaking');
-        await wait(900 + step.text.length * 140);
+        const speakMs = 900 + step.text.length * 140;
+        speak(step.text, speakMs);
+        try {
+            await wait(speakMs);
+        } finally {
+            // 場面を切り替えて途中で終わったときも、口を閉じる
+            stopSpeaking();
+        }
         voice.classList.remove('is-speaking');
         hanako.classList.remove('is-speaking');
         li.classList.remove('is-reading');
@@ -409,6 +496,7 @@ const people = Object.fromEntries(members.map((m) => [m.id, m]));
         paused = value;
         section.classList.toggle('is-paused', value);
         playLabel.textContent = value ? 'デモを再生' : 'デモを一時停止';
+        syncAvatar();
         start();
     };
 
@@ -443,6 +531,8 @@ const people = Object.fromEntries(members.map((m) => [m.id, m]));
         hanako.classList.add('is-away');
         voice.classList.remove('is-on', 'is-speaking');
         voiceText.textContent = '';
+        stopSpeaking();
+        syncAvatar();
         sceneButtons.forEach((b) => b.setAttribute('aria-pressed', String(Number(b.dataset.voiceScene) === index)));
 
         if (paused) {
@@ -478,6 +568,17 @@ const people = Object.fromEntries(members.map((m) => [m.id, m]));
         start();
     });
     io.observe(list);
+
+    // はなこは、通話画面が画面の半分の高さまで近づいたら作り、離れたら止める
+    const avatarIo = new IntersectionObserver(
+        ([entry]) => {
+            avatarNear = entry.isIntersecting;
+            if (avatarNear) createAvatar();
+            syncAvatar();
+        },
+        { rootMargin: '50% 0px' },
+    );
+    avatarIo.observe(stage);
 </script>
 
 <style>
@@ -1352,6 +1453,42 @@ const people = Object.fromEntries(members.map((m) => [m.id, m]));
 
     .dc-voice.is-speaking .dc-voice-talk {
         opacity: 1;
+    }
+
+    /* パペットアニメーションのはなこ。動かせるときは、控えの絵の代わりに出す */
+    .dc-voice-puppet {
+        display: none;
+        position: absolute;
+        /* 元の絵（縦横 3:4）の横幅を枠にそろえ、耳の先が枠の上端に来る位置。
+           揺れても切れないよう、キャンバスは絵より 7% ずつ広い（fitScale 1.72 = 絵がキャンバスの 86%） */
+        left: -13.8%;
+        top: -12.8%;
+        width: 122.4%;
+        height: 163.2%;
+        filter: drop-shadow(0 14px 18px rgb(var(--shadow-rgb) / 0.28));
+        /* 控えの絵と同じく、枠の高さの 70%〜97% で下端をふわっと消す（キャンバスの高さに直した値） */
+        -webkit-mask-image: linear-gradient(to bottom, #000 50.7%, transparent 67.3%);
+        mask-image: linear-gradient(to bottom, #000 50.7%, transparent 67.3%);
+    }
+
+    .dc-voice.has-puppet .dc-voice-puppet {
+        display: block;
+    }
+
+    .dc-voice.has-puppet img {
+        display: none;
+    }
+
+    /* 動いている間は、クリックで喜ぶ（当たり判定はスクリプトで、はなこが描かれている所だけ） */
+    .dc-voice.is-live .dc-voice-body {
+        pointer-events: auto;
+        user-select: none;
+        -webkit-tap-highlight-color: transparent;
+    }
+
+    /* 体ごと跳ねるのは控えの絵のときだけ。パペットのはなこは口と手で話す */
+    .dc-voice.has-puppet.is-speaking .dc-voice-body {
+        animation: none;
     }
 
     /* 声が広がる波紋 */

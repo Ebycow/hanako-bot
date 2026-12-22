@@ -1,0 +1,43 @@
+/* パペットのはなこをクリックしたときの見た目（src/scripts/puppet-joy.ts）。
+   ヒーローと通話デモの両方で使う */
+
+.is-puppet-hover {
+    cursor: pointer;
+}
+
+/* クリックした所から浮かぶハート。スクリプトで足し、アニメーションが終わったら消す */
+.puppet-heart {
+    position: absolute;
+    z-index: 3;
+    width: 22px;
+    height: 22px;
+    margin: -11px 0 0 -11px;
+    color: var(--pink);
+    pointer-events: none;
+    animation: puppet-heart 0.9s ease-out forwards;
+}
+
+.puppet-heart svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+    filter: drop-shadow(0 2px 3px rgb(var(--shadow-rgb) / 0.3));
+}
+
+@keyframes puppet-heart {
+    0% {
+        opacity: 0;
+        scale: 0.4;
+        rotate: var(--tilt);
+    }
+    20% {
+        opacity: 1;
+        scale: 1.15;
+    }
+    100% {
+        opacity: 0;
+        scale: 1;
+        rotate: var(--tilt);
+        translate: 0 -46px;
+    }
+}

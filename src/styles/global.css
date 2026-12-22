@@ -11,4 +11,5 @@
 @import './components/callout.css';
 @import './components/steps.css';
 @import './components/table.css';
+@import './components/puppet.css';
 @import './reveal.css'; /* 動きを減らす設定で上書きするので最後 */
